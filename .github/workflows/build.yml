@@ -1,0 +1,70 @@
+# Builds Finance Tracker for macOS (Apple Silicon + Intel) and Windows.
+# - Run it by hand: Actions tab -> Build -> Run workflow. Download the files from the run's "Artifacts".
+# - Push a tag like v0.1.0 to also publish them as a GitHub Release.
+# Needs the repository secret GOOGLE_CLIENT_JSON (the contents of src-tauri/google-client.json).
+# Without it the app still builds, but Google sign-in is turned off.
+name: Build
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, target: aarch64-apple-darwin, name: macos-apple-silicon }
+          - { os: macos-latest, target: x86_64-apple-darwin, name: macos-intel }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, name: windows }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Add Google client
+        shell: bash
+        env:
+          GOOGLE_CLIENT_JSON: ${{ secrets.GOOGLE_CLIENT_JSON }}
+        run: |
+          if [ -n "$GOOGLE_CLIENT_JSON" ]; then
+            printf '%s' "$GOOGLE_CLIENT_JSON" > src-tauri/google-client.json
+          else
+            echo "::warning::GOOGLE_CLIENT_JSON secret not set; building without Google sign-in"
+          fi
+
+      - run: bun install --frozen-lockfile
+
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tauriScript: bun run tauri
+          args: --target ${{ matrix.target }}
+          # Only tag pushes create a (draft) GitHub Release.
+          tagName: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
+          releaseName: Finance Tracker ${{ github.ref_name }}
+          releaseDraft: true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: finance-tracker-${{ matrix.name }}
+          path: |
+            src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+            src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe
+            src-tauri/target/${{ matrix.target }}/release/bundle/msi/*.msi
+          if-no-files-found: error

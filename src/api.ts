@@ -2,7 +2,39 @@ import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 
 export type Kind = "simple" | "subs" | "itemized";
-export type TrackerSummary = { id: string; name: string; depositsCents: number; expensesCents: number };
+export type TrackerKind = "tx" | "networth";
+export type NetWorthSummary = { net: number; assets: number; liabilities: number; change: number; series: number[] };
+export type TrackerSummary = {
+  id: string;
+  name: string;
+  depositsCents: number;
+  expensesCents: number;
+  count: number;
+  openingCents: number;
+  balanceCents: number;
+  kind: TrackerKind;
+  netWorth: NetWorthSummary | null;
+};
+export type Side = "asset" | "liability";
+export type Account = { id: string; name: string; side: Side };
+export type NwCell = { cents: number | null; explicit: boolean };
+export type NetWorth = {
+  id: string;
+  name: string;
+  bookId: string;
+  bookName: string;
+  startDate: string;
+  endDate: string | null;
+  /** "YYYY-MM" from the book's start to this month */
+  months: string[];
+  accounts: Account[];
+  /** per account, aligned with months */
+  cells: NwCell[][];
+  assets: number[];
+  liabilities: number[];
+  net: number[];
+};
+export type BalanceEdit = { accountId: string; month: string; cents: number | null };
 export type Book = {
   id: string;
   name: string;
@@ -33,7 +65,6 @@ export type Tx = {
   kind: "deposit" | "expense";
   amountCents: number;
   description: string;
-  note: string;
   categoryId: string;
   categoryName: string;
 };
@@ -46,6 +77,9 @@ export type TrackerView = {
   endDate: string | null;
   depositsCents: number;
   expensesCents: number;
+  openingCents: number;
+  /** starting balance + everything up to the end of the viewed period */
+  balanceCents: number;
   categories: Category[];
   recent: Tx[];
 };
@@ -57,17 +91,24 @@ export type NewTx = {
   kind: "deposit" | "expense";
   amountCents: number;
   description: string;
-  note: string;
 };
 export type Settings = { theme: "light" | "dark" | "system"; currency: string; dateFormat: string; itemEntry: "single" | "grid" };
 export type SubEdit = { id: string | null; name: string };
 
 export const api = {
   listBooks: (from: string, to: string) => invoke<Book[]>("list_books", { from, to }),
-  createBook: (a: { name: string; startDate: string; endDate: string | null; trackerName: string; categories: NewCategory[] }) =>
+  createBook: (a: { name: string; startDate: string; endDate: string | null; trackerName: string; openingCents: number; kind: TrackerKind; categories: NewCategory[] }) =>
     invoke<[string, string]>("create_book", a), // [bookId, trackerId]
-  addTracker: (bookId: string, name: string, categories: NewCategory[]) =>
-    invoke<string>("add_tracker", { bookId, name, categories }),
+  addTracker: (bookId: string, name: string, openingCents: number, kind: TrackerKind) => invoke<string>("add_tracker", { bookId, name, openingCents, kind, categories: [] }),
+  netWorth: (trackerId: string) => invoke<NetWorth>("net_worth", { trackerId }),
+  addAccount: (trackerId: string, name: string, side: Side) => invoke<string>("add_account", { trackerId, name, side }),
+  updateAccount: (id: string, name: string, side: Side) => invoke<void>("update_account", { id, name, side }),
+  deleteAccount: (id: string) => invoke<void>("delete_account", { id }),
+  moveAccount: (id: string, dir: number) => invoke<void>("move_account", { id, dir }),
+  setValues: (edits: BalanceEdit[]) => invoke<void>("set_values", { edits }),
+  updateTracker: (id: string, name: string, openingCents: number) => invoke<void>("update_tracker", { id, name, openingCents }),
+  deleteTracker: (id: string) => invoke<void>("delete_tracker", { id }),
+  updateTransaction: (id: string, entry: NewTx) => invoke<void>("update_transaction", { id, entry }),
   updateBook: (id: string, name: string, startDate: string, endDate: string | null) =>
     invoke<void>("update_book", { id, name, startDate, endDate }),
   deleteBook: (id: string) => invoke<void>("delete_book", { id }),
@@ -106,6 +147,11 @@ export function monthRange(ym: string): [string, string] {
   const last = new Date(y, m, 0).getDate();
   return [`${ym}-01`, `${ym}-${pad(last)}`];
 }
+export function addDays(iso: string, n: number): string {
+  const [y, m, d] = iso.split("-").map(Number);
+  const t = new Date(y, m - 1, d + n);
+  return `${t.getFullYear()}-${pad(t.getMonth() + 1)}-${pad(t.getDate())}`;
+}
 export function shiftMonth(ym: string, by: number): string {
   const [y, m] = ym.split("-").map(Number);
   const d = new Date(y, m - 1 + by, 1);
@@ -142,6 +188,18 @@ export function parseCents(input: string): number | null {
   const cents = Number(whole) * 100 + Number(frac.padEnd(2, "0"));
   return Number.isSafeInteger(cents) && cents > 0 ? cents : null;
 }
+
+/** Like parseCents but allows a leading minus and treats blank as 0 (for starting balances). */
+export function parseSignedCents(input: string): number | null {
+  const s = input.replace(/[,\s$]/g, "");
+  if (s === "" || s === "-") return 0;
+  const neg = s.startsWith("-");
+  if (!/^-?\d+(\.\d{0,2})?$/.test(s)) return null;
+  const [whole, frac = ""] = s.replace("-", "").split(".");
+  const cents = Number(whole) * 100 + Number(frac.padEnd(2, "0"));
+  return Number.isSafeInteger(cents) ? (neg ? -cents : cents) : null;
+}
+export const centsToInput = (c: number) => (c === 0 ? "" : (c / 100).toFixed(2));
 
 export function fmtMoney(cents: number, currency: string, sign = false): string {
   const s = new Intl.NumberFormat(undefined, { style: "currency", currency }).format(Math.abs(cents) / 100);

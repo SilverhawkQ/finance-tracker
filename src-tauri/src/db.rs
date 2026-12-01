@@ -68,11 +68,58 @@ CREATE TRIGGER book_au AFTER UPDATE OF name,start_date,end_date ON books BEGIN U
 PRAGMA user_version = 1;
 ";
 
+/// v2: starting balance per tracker, tracker <-> sheet tab link (so renames keep the tab),
+/// and Note folded into Description.
+const MIGRATION_2: &str = "
+ALTER TABLE trackers ADD COLUMN opening_cents INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE trackers ADD COLUMN updated_at TEXT NOT NULL DEFAULT '';
+ALTER TABLE trackers ADD COLUMN sheet_tab INTEGER;
+CREATE TABLE deleted_tab(sheet_tab INTEGER NOT NULL, book_id TEXT NOT NULL);
+CREATE TRIGGER trk_au AFTER UPDATE OF name,opening_cents ON trackers BEGIN UPDATE books SET dirty=1 WHERE id=NEW.book_id; END;
+CREATE TRIGGER trk_ad AFTER DELETE ON trackers BEGIN
+  INSERT INTO deleted_tab(sheet_tab,book_id) SELECT OLD.sheet_tab, OLD.book_id WHERE OLD.sheet_tab IS NOT NULL;
+  UPDATE books SET dirty=1 WHERE id=OLD.book_id; END;
+UPDATE transactions SET description = CASE WHEN description='' THEN note ELSE description || ' — ' || note END, note=''
+  WHERE note<>'';
+PRAGMA user_version = 2;
+";
+
+/// v3: net-worth trackers. Accounts hold one value per month; NULL means "carry the previous month".
+const MIGRATION_3: &str = "
+ALTER TABLE trackers ADD COLUMN kind TEXT NOT NULL DEFAULT 'tx';
+CREATE TABLE accounts(
+  id TEXT PRIMARY KEY, tracker_id TEXT NOT NULL REFERENCES trackers(id) ON DELETE CASCADE,
+  name TEXT NOT NULL, side TEXT NOT NULL CHECK(side IN ('asset','liability')), position INTEGER NOT NULL);
+CREATE TABLE balances(
+  account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, month TEXT NOT NULL,
+  cents INTEGER, updated_at TEXT NOT NULL, PRIMARY KEY(account_id, month));
+CREATE TABLE deleted_account(id TEXT PRIMARY KEY, book_id TEXT NOT NULL);
+CREATE TRIGGER acc_ai AFTER INSERT ON accounts BEGIN
+  UPDATE books SET dirty=1 WHERE id=(SELECT book_id FROM trackers WHERE id=NEW.tracker_id); END;
+CREATE TRIGGER acc_au AFTER UPDATE ON accounts BEGIN
+  UPDATE books SET dirty=1 WHERE id=(SELECT book_id FROM trackers WHERE id=NEW.tracker_id); END;
+CREATE TRIGGER acc_ad AFTER DELETE ON accounts BEGIN
+  INSERT OR REPLACE INTO deleted_account(id,book_id)
+    SELECT OLD.id, k.book_id FROM trackers k JOIN books b ON b.id=k.book_id WHERE k.id=OLD.tracker_id AND b.spreadsheet_id IS NOT NULL;
+  UPDATE books SET dirty=1 WHERE id=(SELECT book_id FROM trackers WHERE id=OLD.tracker_id); END;
+CREATE TRIGGER bal_ai AFTER INSERT ON balances BEGIN
+  UPDATE books SET dirty=1 WHERE id=(SELECT k.book_id FROM accounts a JOIN trackers k ON k.id=a.tracker_id WHERE a.id=NEW.account_id); END;
+CREATE TRIGGER bal_au AFTER UPDATE ON balances BEGIN
+  UPDATE books SET dirty=1 WHERE id=(SELECT k.book_id FROM accounts a JOIN trackers k ON k.id=a.tracker_id WHERE a.id=NEW.account_id); END;
+PRAGMA user_version = 3;
+";
+
 fn init(c: &Connection) -> rusqlite::Result<()> {
     c.execute_batch(SCHEMA)?;
     let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if v < 1 {
         c.execute_batch(&format!("BEGIN;{MIGRATION_1}COMMIT;"))?;
+    }
+    if v < 2 {
+        c.execute_batch(&format!("BEGIN;{MIGRATION_2}COMMIT;"))?;
+    }
+    if v < 3 {
+        c.execute_batch(&format!("BEGIN;{MIGRATION_3}COMMIT;"))?;
     }
     Ok(())
 }
@@ -136,6 +183,13 @@ pub struct TrackerSummary {
     pub name: String,
     pub deposits_cents: i64,
     pub expenses_cents: i64,
+    pub count: i64,
+    pub opening_cents: i64,
+    /// opening + deposits - expenses over the requested range
+    pub balance_cents: i64,
+    /// "tx" (deposits and expenses) or "networth" (account values per month)
+    pub kind: String,
+    pub net_worth: Option<crate::networth::Summary>,
 }
 
 #[derive(Serialize, Debug)]
@@ -173,7 +227,6 @@ pub struct Tx {
     pub kind: String,
     pub amount_cents: i64,
     pub description: String,
-    pub note: String,
     pub category_id: String,
     pub category_name: String,
 }
@@ -188,8 +241,6 @@ pub struct NewTx {
     pub amount_cents: i64,
     #[serde(default)]
     pub description: String,
-    #[serde(default)]
-    pub note: String,
 }
 
 #[derive(Serialize, Debug)]
@@ -203,22 +254,28 @@ pub struct TrackerView {
     pub end_date: Option<String>,
     pub deposits_cents: i64,
     pub expenses_cents: i64,
+    pub opening_cents: i64,
+    /// opening + everything up to the end of the period
+    pub balance_cents: i64,
     pub categories: Vec<Category>,
     pub recent: Vec<Tx>,
 }
 
 // ---------- books & trackers ----------
 
-fn totals(c: &Connection, tracker_id: &str, from: &str, to: &str) -> Res<(i64, i64)> {
+/// (deposits, expenses, count) of a tracker within [from, to].
+fn totals(c: &Connection, tracker_id: &str, from: &str, to: &str) -> Res<(i64, i64, i64)> {
     c.query_row(
         "SELECT COALESCE(SUM(CASE WHEN kind='deposit' THEN amount_cents END),0),
-                COALESCE(SUM(CASE WHEN kind='expense' THEN amount_cents END),0)
+                COALESCE(SUM(CASE WHEN kind='expense' THEN amount_cents END),0), COUNT(*)
          FROM transactions WHERE tracker_id=?1 AND date BETWEEN ?2 AND ?3",
         params![tracker_id, from, to],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )
     .map_err(err)
 }
+
+const MAX_CENTS: i64 = 1_000_000_000_000_00; // a trillion, to keep sums far from overflow
 
 pub fn list_books(c: &Connection, from: &str, to: &str) -> Res<Vec<Book>> {
     let mut stmt = c
@@ -238,19 +295,20 @@ pub fn list_books(c: &Connection, from: &str, to: &str) -> Res<Vec<Book>> {
         .collect::<Result<Vec<_>, _>>()
         .map_err(err)?;
     let mut tstmt = c
-        .prepare("SELECT id,name FROM trackers WHERE book_id=?1 ORDER BY position")
+        .prepare("SELECT id,name,opening_cents,kind FROM trackers WHERE book_id=?1 ORDER BY position")
         .map_err(err)?;
     let mut out = Vec::new();
     for (id, name, start_date, end_date, (sheet, synced_at, dirty)) in rows {
         let trackers = tstmt
-            .query_map([&id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .query_map([&id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?)))
             .map_err(err)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(err)?;
         let mut ts = Vec::new();
-        for (tid, tname) in trackers {
-            let (d, e) = totals(c, &tid, from, to)?;
-            ts.push(TrackerSummary { id: tid, name: tname, deposits_cents: d, expenses_cents: e });
+        for (tid, tname, opening, kind) in trackers {
+            let (d, e, n) = totals(c, &tid, from, to)?;
+            let net_worth = if kind == "networth" { Some(crate::networth::summary(c, &tid)?) } else { None };
+            ts.push(TrackerSummary { id: tid, name: tname, deposits_cents: d, expenses_cents: e, count: n, opening_cents: opening, balance_cents: opening + d - e, kind, net_worth });
         }
         out.push(Book { id, name, start_date, end_date, is_google: sheet.is_some(), spreadsheet_id: sheet, synced_at, dirty, trackers: ts });
     }
@@ -264,6 +322,8 @@ pub fn create_book(
     start: &str,
     end: Option<&str>,
     tracker_name: &str,
+    opening_cents: i64,
+    kind: &str,
     cats: &[NewCategory],
 ) -> Res<(String, String)> {
     let name = clean(name, "Book name")?;
@@ -275,22 +335,47 @@ pub fn create_book(
         params![book_id, name, start, end, now()],
     )
     .map_err(err)?;
-    let tracker_id = add_tracker_in(&tx, &book_id, tracker_name, cats)?;
+    let tracker_id = add_tracker_in(&tx, &book_id, tracker_name, opening_cents, kind, cats)?;
     tx.commit().map_err(err)?;
     Ok((book_id, tracker_id))
 }
 
-pub fn add_tracker(c: &Connection, book_id: &str, name: &str, cats: &[NewCategory]) -> Res<String> {
+pub fn add_tracker(c: &Connection, book_id: &str, name: &str, opening_cents: i64, kind: &str, cats: &[NewCategory]) -> Res<String> {
     let tx = c.unchecked_transaction().map_err(err)?;
-    let id = add_tracker_in(&tx, book_id, name, cats)?;
+    let id = add_tracker_in(&tx, book_id, name, opening_cents, kind, cats)?;
     tx.commit().map_err(err)?;
     Ok(id)
 }
 
-pub(crate) fn add_tracker_in(c: &Connection, book_id: &str, name: &str, cats: &[NewCategory]) -> Res<String> {
+/// Tracker names become sheet tabs: unique per book (case-insensitive) and not the app's own tab names.
+fn check_tracker_name(c: &Connection, book_id: &str, name: &str, except: Option<&str>) -> Res<String> {
     let name = clean(name, "Tracker name")?;
     if RESERVED_TABS.contains(&name.to_lowercase().as_str()) {
         return Err(format!("\"{name}\" is reserved. Pick another tracker name."));
+    }
+    let dup: i64 = c
+        .query_row(
+            "SELECT COUNT(*) FROM trackers WHERE book_id=?1 AND lower(name)=lower(?2) AND id IS NOT ?3",
+            params![book_id, name, except],
+            |r| r.get(0),
+        )
+        .map_err(err)?;
+    if dup > 0 {
+        return Err(format!("This book already has a tracker called \"{name}\""));
+    }
+    Ok(name)
+}
+
+fn check_opening(cents: i64) -> Res<()> {
+    if cents.abs() >= MAX_CENTS {
+        return Err("That starting balance is too large".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn add_tracker_in(c: &Connection, book_id: &str, name: &str, opening_cents: i64, kind: &str, cats: &[NewCategory]) -> Res<String> {
+    if kind != "tx" && kind != "networth" {
+        return Err(format!("Unknown tracker type: {kind}"));
     }
     let exists: i64 = c
         .query_row("SELECT COUNT(*) FROM books WHERE id=?1", [book_id], |r| r.get(0))
@@ -298,29 +383,49 @@ pub(crate) fn add_tracker_in(c: &Connection, book_id: &str, name: &str, cats: &[
     if exists == 0 {
         return Err("Book not found".into());
     }
-    let dup: i64 = c
-        .query_row(
-            "SELECT COUNT(*) FROM trackers WHERE book_id=?1 AND lower(name)=lower(?2)",
-            params![book_id, name],
-            |r| r.get(0),
-        )
-        .map_err(err)?;
-    if dup > 0 {
-        return Err(format!("This book already has a tracker called \"{name}\""));
-    }
+    let name = check_tracker_name(c, book_id, name, None)?;
+    check_opening(opening_cents)?;
     let pos: i64 = c
         .query_row("SELECT COALESCE(MAX(position)+1,0) FROM trackers WHERE book_id=?1", [book_id], |r| r.get(0))
         .map_err(err)?;
     let id = new_id();
     c.execute(
-        "INSERT INTO trackers(id,book_id,name,position) VALUES(?1,?2,?3,?4)",
-        params![id, book_id, name, pos],
+        "INSERT INTO trackers(id,book_id,name,position,opening_cents,updated_at,kind) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![id, book_id, name, pos, if kind == "tx" { opening_cents } else { 0 }, now(), kind],
     )
     .map_err(err)?;
     for cat in cats {
         add_category_in(c, &id, cat)?;
     }
     Ok(id)
+}
+
+pub fn update_tracker(c: &Connection, id: &str, name: &str, opening_cents: i64) -> Res<()> {
+    let book_id: String = c
+        .query_row("SELECT book_id FROM trackers WHERE id=?1", [id], |r| r.get(0))
+        .optional()
+        .map_err(err)?
+        .ok_or("Tracker not found")?;
+    let name = check_tracker_name(c, &book_id, name, Some(id))?;
+    check_opening(opening_cents)?;
+    c.execute(
+        "UPDATE trackers SET name=?2, opening_cents=?3, updated_at=?4 WHERE id=?1",
+        params![id, name, opening_cents, now()],
+    )
+    .map_err(err)?;
+    Ok(())
+}
+
+/// Deletes a tracker and its entries. A book always keeps at least one tracker.
+pub fn delete_tracker(c: &Connection, id: &str) -> Res<()> {
+    let left: i64 = c
+        .query_row("SELECT COUNT(*) FROM trackers WHERE book_id=(SELECT book_id FROM trackers WHERE id=?1)", [id], |r| r.get(0))
+        .map_err(err)?;
+    if left <= 1 {
+        return Err("A book needs at least one tracker. Remove the whole book instead.".into());
+    }
+    c.execute("DELETE FROM trackers WHERE id=?1", [id]).map_err(err)?;
+    Ok(())
 }
 
 pub fn update_book(c: &Connection, id: &str, name: &str, start: &str, end: Option<&str>) -> Res<()> {
@@ -356,6 +461,8 @@ pub fn update_book(c: &Connection, id: &str, name: &str, start: &str, end: Optio
 pub fn delete_book(c: &Connection, id: &str) -> Res<()> {
     c.execute("DELETE FROM books WHERE id=?1", [id]).map_err(err)?;
     c.execute("DELETE FROM deleted_tx WHERE book_id=?1", [id]).map_err(err)?;
+    c.execute("DELETE FROM deleted_tab WHERE book_id=?1", [id]).map_err(err)?;
+    c.execute("DELETE FROM deleted_account WHERE book_id=?1", [id]).map_err(err)?;
     Ok(())
 }
 
@@ -553,9 +660,13 @@ pub fn add_transactions(c: &Connection, ts: &[NewTx]) -> Res<usize> {
     Ok(ts.len())
 }
 
-fn insert_tx(c: &Connection, t: &NewTx) -> Res<String> {
+/// Checks an entry against its tracker, category and book timeframe. Returns the trimmed description.
+fn validate_tx(c: &Connection, t: &NewTx) -> Res<String> {
     if t.amount_cents <= 0 {
         return Err("Amount must be more than zero".into());
+    }
+    if t.amount_cents >= MAX_CENTS {
+        return Err("That amount is too large".into());
     }
     if t.kind != "deposit" && t.kind != "expense" {
         return Err("Entry must be a deposit or an expense".into());
@@ -576,7 +687,6 @@ fn insert_tx(c: &Connection, t: &NewTx) -> Res<String> {
     if cat_kind == "subs" {
         return Err("Pick a subcategory".into());
     }
-    let description = t.description.trim();
     let (start, end): (String, Option<String>) = c
         .query_row(
             "SELECT b.start_date, b.end_date FROM trackers k JOIN books b ON b.id=k.book_id WHERE k.id=?1",
@@ -590,14 +700,42 @@ fn insert_tx(c: &Connection, t: &NewTx) -> Res<String> {
             end.as_deref().unwrap_or("ongoing")
         ));
     }
+    let d = t.description.trim();
+    if d.chars().count() > 500 {
+        return Err("That description is too long".into());
+    }
+    Ok(d.to_string())
+}
+
+fn insert_tx(c: &Connection, t: &NewTx) -> Res<String> {
+    let description = validate_tx(c, t)?;
     let id = new_id();
     c.execute(
-        "INSERT INTO transactions(id,tracker_id,category_id,date,kind,amount_cents,description,note,updated_at)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-        params![id, t.tracker_id, t.category_id, t.date, t.kind, t.amount_cents, description, t.note.trim(), now()],
+        "INSERT INTO transactions(id,tracker_id,category_id,date,kind,amount_cents,description,updated_at)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![id, t.tracker_id, t.category_id, t.date, t.kind, t.amount_cents, description, now()],
     )
     .map_err(err)?;
     Ok(id)
+}
+
+/// Edits an entry in place. It stays in the same tracker.
+pub fn update_transaction(c: &Connection, id: &str, t: &NewTx) -> Res<()> {
+    let tracker: String = c
+        .query_row("SELECT tracker_id FROM transactions WHERE id=?1", [id], |r| r.get(0))
+        .optional()
+        .map_err(err)?
+        .ok_or("Entry not found")?;
+    if tracker != t.tracker_id {
+        return Err("An entry can't move to another tracker".into());
+    }
+    let description = validate_tx(c, t)?;
+    c.execute(
+        "UPDATE transactions SET category_id=?2,date=?3,kind=?4,amount_cents=?5,description=?6,updated_at=?7 WHERE id=?1",
+        params![id, t.category_id, t.date, t.kind, t.amount_cents, description, now()],
+    )
+    .map_err(err)?;
+    Ok(())
 }
 
 pub fn delete_transaction(c: &Connection, id: &str) -> Res<()> {
@@ -608,7 +746,7 @@ pub fn delete_transaction(c: &Connection, id: &str) -> Res<()> {
     Ok(())
 }
 
-const TX_SELECT: &str = "SELECT t.id, t.date, t.kind, t.amount_cents, t.description, t.note, t.category_id,
+const TX_SELECT: &str = "SELECT t.id, t.date, t.kind, t.amount_cents, t.description, t.category_id,
     CASE WHEN p.name IS NULL THEN c.name ELSE p.name || ' · ' || c.name END
   FROM transactions t JOIN categories c ON c.id=t.category_id LEFT JOIN categories p ON p.id=c.parent_id";
 
@@ -619,9 +757,8 @@ fn map_tx(r: &rusqlite::Row) -> rusqlite::Result<Tx> {
         kind: r.get(2)?,
         amount_cents: r.get(3)?,
         description: r.get(4)?,
-        note: r.get(5)?,
-        category_id: r.get(6)?,
-        category_name: r.get(7)?,
+        category_id: r.get(5)?,
+        category_name: r.get(6)?,
     })
 }
 
@@ -637,16 +774,18 @@ pub fn category_items(c: &Connection, category_id: &str, from: &str, to: &str) -
 }
 
 pub fn tracker_view(c: &Connection, tracker_id: &str, from: &str, to: &str) -> Res<TrackerView> {
-    let (name, book_id, book_name, start_date, end_date): (String, String, String, String, Option<String>) = c
+    let (name, book_id, book_name, start_date, end_date, opening_cents): (String, String, String, String, Option<String>, i64) = c
         .query_row(
-            "SELECT k.name, b.id, b.name, b.start_date, b.end_date FROM trackers k JOIN books b ON b.id=k.book_id WHERE k.id=?1",
+            "SELECT k.name, b.id, b.name, b.start_date, b.end_date, k.opening_cents FROM trackers k JOIN books b ON b.id=k.book_id WHERE k.id=?1",
             [tracker_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )
         .optional()
         .map_err(err)?
         .ok_or("Tracker not found")?;
-    let (deposits_cents, expenses_cents) = totals(c, tracker_id, from, to)?;
+    let (deposits_cents, expenses_cents, _) = totals(c, tracker_id, from, to)?;
+    let (all_d, all_e, _) = totals(c, tracker_id, "0000-01-01", to)?;
+    let balance_cents = opening_cents + all_d - all_e;
 
     // per-category sums for the period
     let mut sums: HashMap<String, (i64, i64, i64)> = HashMap::new();
@@ -706,7 +845,7 @@ pub fn tracker_view(c: &Connection, tracker_id: &str, from: &str, to: &str) -> R
         .collect::<Result<Vec<_>, _>>()
         .map_err(err)?;
 
-    Ok(TrackerView { id: tracker_id.to_string(), name, book_id, book_name, start_date, end_date, deposits_cents, expenses_cents, categories, recent })
+    Ok(TrackerView { id: tracker_id.to_string(), name, book_id, book_name, start_date, end_date, deposits_cents, expenses_cents, opening_cents, balance_cents, categories, recent })
 }
 
 // ---------- settings (device-only, never synced) ----------
@@ -744,13 +883,13 @@ mod tests {
         NewCategory { name: name.into(), kind: kind.into(), subs: subs.iter().map(|s| s.to_string()).collect() }
     }
     fn tx(tracker: &str, category: &str, date: &str, kind: &str, cents: i64, desc: &str) -> NewTx {
-        NewTx { tracker_id: tracker.into(), category_id: category.into(), date: date.into(), kind: kind.into(), amount_cents: cents, description: desc.into(), note: String::new() }
+        NewTx { tracker_id: tracker.into(), category_id: category.into(), date: date.into(), kind: kind.into(), amount_cents: cents, description: desc.into() }
     }
 
     #[test]
     fn full_flow() {
         let c = open_memory();
-        let (book, tr) = create_book(&c, "Household", "2026-09-01", None, "Checking",
+        let (book, tr) = create_book(&c, "Household", "2026-09-01", None, "Checking", 0, "tx",
             &[cat("Income", "simple", &[]), cat("Utilities", "subs", &["Electric", "Gas"]), cat("Misc", "itemized", &[])]).unwrap();
         let v = tracker_view(&c, &tr, "2026-11-01", "2026-11-30").unwrap();
         let income = v.categories[0].id.clone();
@@ -769,7 +908,7 @@ mod tests {
         assert!(add_transaction(&c, &tx(&tr, &misc, "2026-08-31", "expense", 100, "x")).unwrap_err().contains("outside"));
         assert!(add_transaction(&c, &tx(&tr, &misc, "2026-11-03", "expense", 0, "x")).is_err());
         assert!(add_category(&c, &tr, &cat("utilities", "simple", &[])).unwrap_err().contains("already"));
-        assert!(add_tracker(&c, &book, "Overview", &[]).unwrap_err().contains("reserved"));
+        assert!(add_tracker(&c, &book, "Overview", 0, "tx", &[]).unwrap_err().contains("reserved"));
 
         // totals, with subcategories rolled into the parent
         let v = tracker_view(&c, &tr, "2026-11-01", "2026-11-30").unwrap();
@@ -810,11 +949,11 @@ mod tests {
     #[test]
     fn category_rules() {
         let c = open_memory();
-        let (_, tr) = create_book(&c, "B", "2026-01-01", Some("2026-12-31"), "T", &[]).unwrap();
+        let (_, tr) = create_book(&c, "B", "2026-01-01", Some("2026-12-31"), "T", 0, "tx", &[]).unwrap();
         assert!(add_category(&c, &tr, &cat("Utilities", "subs", &[])).is_err());
         assert!(add_category(&c, &tr, &cat("Rent", "simple", &["x"])).is_err());
         assert!(add_category(&c, &tr, &cat("U", "subs", &["Gas", "gas"])).is_err());
-        assert!(create_book(&c, "B", "2026-05-01", Some("2026-04-01"), "T", &[]).is_err());
+        assert!(create_book(&c, "B", "2026-05-01", Some("2026-04-01"), "T", 0, "tx", &[]).is_err());
     }
 
     fn count(c: &Connection, cat: &str) -> i64 {
@@ -831,7 +970,7 @@ mod tests {
     #[test]
     fn category_edits_move_entries() {
         let c = open_memory();
-        let (_, tr) = create_book(&c, "B", "2026-01-01", None, "T", &[cat("Bills", "simple", &[])]).unwrap();
+        let (_, tr) = create_book(&c, "B", "2026-01-01", None, "T", 0, "tx", &[cat("Bills", "simple", &[])]).unwrap();
         let bills = tracker_view(&c, &tr, "2026-01-01", "2026-12-31").unwrap().categories[0].id.clone();
         // nameless entry is fine now
         add_transaction(&c, &tx(&tr, &bills, "2026-02-01", "expense", 100, "")).unwrap();
@@ -865,12 +1004,68 @@ mod tests {
     #[test]
     fn batch_is_all_or_nothing() {
         let c = open_memory();
-        let (_, tr) = create_book(&c, "B", "2026-01-01", Some("2026-12-31"), "T", &[cat("Misc", "itemized", &[])]).unwrap();
+        let (_, tr) = create_book(&c, "B", "2026-01-01", Some("2026-12-31"), "T", 0, "tx", &[cat("Misc", "itemized", &[])]).unwrap();
         let misc = tracker_view(&c, &tr, "2026-01-01", "2026-12-31").unwrap().categories[0].id.clone();
         let bad = [tx(&tr, &misc, "2026-03-01", "expense", 100, ""), tx(&tr, &misc, "2027-03-01", "expense", 100, "")];
         assert!(add_transactions(&c, &bad).unwrap_err().starts_with("Row 2:"));
         assert_eq!(count(&c, &misc), 0);
         assert_eq!(add_transactions(&c, &bad[..1]).unwrap(), 1);
         assert!(add_transactions(&c, &[]).is_err());
+    }
+
+    #[test]
+    fn trackers_balances_and_entry_edits() {
+        let c = open_memory();
+        let (book, a) = create_book(&c, "Vacations", "2026-01-01", None, "Japan", 150000, "tx", &[cat("Food", "subs", &["Ramen", "Sushi"])]).unwrap();
+        let b = add_tracker(&c, &book, "Italy", -2500, "tx", &[]).unwrap();
+        assert!(add_tracker(&c, &book, "japan", 0, "tx", &[]).unwrap_err().contains("already"));
+        assert!(update_tracker(&c, &b, "Japan", 0).unwrap_err().contains("already"));
+        update_tracker(&c, &b, "Rome", 100).unwrap();
+
+        let v = tracker_view(&c, &a, "2026-01-01", "2026-12-31").unwrap();
+        let (ramen, sushi) = (v.categories[0].subs[0].id.clone(), v.categories[0].subs[1].id.clone());
+        let id = add_transaction(&c, &tx(&a, &ramen, "2026-03-01", "expense", 1200, "lunch")).unwrap();
+        add_transaction(&c, &tx(&a, &ramen, "2026-05-01", "deposit", 500, "refund")).unwrap();
+
+        // balance at the end of March vs the whole book
+        let march = tracker_view(&c, &a, "2026-03-01", "2026-03-31").unwrap();
+        assert_eq!((march.opening_cents, march.balance_cents), (150000, 148800));
+        let books = list_books(&c, "0000-01-01", "9999-12-31").unwrap();
+        let t = &books[0].trackers;
+        assert_eq!((t[0].balance_cents, t[0].count, t[1].name.as_str(), t[1].balance_cents), (149300, 2, "Rome", 100));
+
+        // quick edit: move to another subcategory, change amount and kind
+        update_transaction(&c, &id, &tx(&a, &sushi, "2026-03-02", "deposit", 900, " dinner ")).unwrap();
+        let items = category_items(&c, &v.categories[0].id, "2026-01-01", "2026-12-31").unwrap();
+        let e = items.iter().find(|t| t.id == id).unwrap();
+        assert_eq!((e.category_name.as_str(), e.kind.as_str(), e.amount_cents, e.description.as_str()), ("Food · Sushi", "deposit", 900, "dinner"));
+        assert!(update_transaction(&c, &id, &tx(&a, &v.categories[0].id, "2026-03-02", "deposit", 900, "")).unwrap_err().contains("subcategory"));
+        assert!(update_transaction(&c, "nope", &tx(&a, &sushi, "2026-03-02", "deposit", 900, "")).is_err());
+
+        // a book keeps at least one tracker; removing one takes its entries
+        delete_tracker(&c, &a).unwrap();
+        assert!(delete_tracker(&c, &b).unwrap_err().contains("at least one"));
+        let left: i64 = c.query_row("SELECT COUNT(*) FROM transactions", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn migration_folds_notes_into_descriptions() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        c.execute_batch(&format!("BEGIN;{MIGRATION_1}COMMIT;")).unwrap();
+        c.execute_batch(
+            "INSERT INTO books(id,name,start_date,created_at) VALUES('b','B','2026-01-01','x');
+             INSERT INTO trackers(id,book_id,name,position) VALUES('t','b','T',0);
+             INSERT INTO categories(id,tracker_id,name,kind,position) VALUES('c','t','C','simple',0);
+             INSERT INTO transactions(id,tracker_id,category_id,date,kind,amount_cents,description,note,updated_at) VALUES
+               ('1','t','c','2026-01-02','expense',1,'Coffee','gift','x'),
+               ('2','t','c','2026-01-02','expense',1,'','only note','x'),
+               ('3','t','c','2026-01-02','expense',1,'plain','','x');",
+        )
+        .unwrap();
+        init(&c).unwrap();
+        let d = |id: &str| c.query_row("SELECT description FROM transactions WHERE id=?1", [id], |r| r.get::<_, String>(0)).unwrap();
+        assert_eq!((d("1"), d("2"), d("3")), ("Coffee — gift".into(), "only note".into(), "plain".into()));
     }
 }

@@ -1,6 +1,7 @@
 mod auth;
 mod db;
 mod google;
+mod networth;
 mod sync;
 
 use db::{NewCategory, NewTx, Res};
@@ -78,14 +79,63 @@ fn create_book(
     start_date: String,
     end_date: Option<String>,
     tracker_name: String,
+    opening_cents: i64,
+    kind: String,
     categories: Vec<NewCategory>,
 ) -> Res<(String, String)> {
-    with(&db, |c| db::create_book(c, &name, &start_date, end_date.as_deref(), &tracker_name, &categories))
+    with(&db, |c| db::create_book(c, &name, &start_date, end_date.as_deref(), &tracker_name, opening_cents, &kind, &categories))
 }
 
 #[tauri::command]
-fn add_tracker(db: State<Db>, book_id: String, name: String, categories: Vec<NewCategory>) -> Res<String> {
-    with(&db, |c| db::add_tracker(c, &book_id, &name, &categories))
+fn add_tracker(db: State<Db>, book_id: String, name: String, opening_cents: i64, kind: String, categories: Vec<NewCategory>) -> Res<String> {
+    with(&db, |c| db::add_tracker(c, &book_id, &name, opening_cents, &kind, &categories))
+}
+
+// ---------- net worth ----------
+
+#[tauri::command]
+fn net_worth(db: State<Db>, tracker_id: String) -> Res<networth::NetWorth> {
+    with(&db, |c| networth::view(c, &tracker_id))
+}
+
+#[tauri::command]
+fn add_account(db: State<Db>, tracker_id: String, name: String, side: String) -> Res<String> {
+    with(&db, |c| networth::add_account(c, &tracker_id, &name, &side))
+}
+
+#[tauri::command]
+fn update_account(db: State<Db>, id: String, name: String, side: String) -> Res<()> {
+    with(&db, |c| networth::update_account(c, &id, &name, &side))
+}
+
+#[tauri::command]
+fn delete_account(db: State<Db>, id: String) -> Res<()> {
+    with(&db, |c| networth::delete_account(c, &id))
+}
+
+#[tauri::command]
+fn move_account(db: State<Db>, id: String, dir: i64) -> Res<()> {
+    with(&db, |c| networth::move_account(c, &id, dir))
+}
+
+#[tauri::command]
+fn set_values(db: State<Db>, edits: Vec<networth::BalanceEdit>) -> Res<()> {
+    with(&db, |c| networth::set_values(c, &edits))
+}
+
+#[tauri::command]
+fn update_tracker(db: State<Db>, id: String, name: String, opening_cents: i64) -> Res<()> {
+    with(&db, |c| db::update_tracker(c, &id, &name, opening_cents))
+}
+
+#[tauri::command]
+fn delete_tracker(db: State<Db>, id: String) -> Res<()> {
+    with(&db, |c| db::delete_tracker(c, &id))
+}
+
+#[tauri::command]
+fn update_transaction(db: State<Db>, id: String, entry: NewTx) -> Res<()> {
+    with(&db, |c| db::update_transaction(c, &id, &entry))
 }
 
 #[tauri::command]
@@ -170,6 +220,15 @@ pub fn run() {
             list_books,
             create_book,
             add_tracker,
+            update_tracker,
+            net_worth,
+            add_account,
+            update_account,
+            delete_account,
+            move_account,
+            set_values,
+            delete_tracker,
+            update_transaction,
             update_book,
             delete_book,
             add_category,

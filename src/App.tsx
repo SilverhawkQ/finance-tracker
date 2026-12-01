@@ -1,22 +1,26 @@
-import { Fragment, useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import "./styles.css";
-import { api, DEFAULT_SETTINGS, errText, fmtDate, fmtMoney, monthLabel, monthRange, openSheet, parseCents, shiftMonth, thisMonth } from "./api";
+import { api, DEFAULT_SETTINGS, errText, fmtDate, fmtMoney, monthLabel, monthRange, openSheet, shiftMonth, thisMonth } from "./api";
 import type { Book, Category, GoogleStatus, RemoteBook, Settings, TrackerView, Tx } from "./api";
-import { BookDialog, defaultDate, EditCategoryDialog, EntryDialog, NewBookDialog, NewCategoryDialog } from "./Dialogs";
+import { BookDialog, defaultDate, EditCategoryDialog, EntryDialog, entryNotice, entryTargets, NewBookDialog, NewCategoryDialog, NewTrackerDialog } from "./Dialogs";
 import { ItemGrid } from "./ItemGrid";
+import { NetWorthPage, Sparkline } from "./NetWorth";
+import { Crumbs, DateField, EntryForm, fmt, Icon, notify, PLUS, Toaster, trail, type Target, type TxKind } from "./ui";
 
-type View = { k: "home" } | { k: "tracker"; id: string } | { k: "items"; trackerId: string; categoryId: string } | { k: "settings" };
+type View = { k: "home" } | { k: "tracker"; id: string } | { k: "items"; trackerId: string; categoryId: string; subs?: string[] } | { k: "settings" };
 type Period = { mode: "month"; ym: string } | { mode: "all" } | { mode: "custom"; from: string; to: string };
 type Dialog =
   | null
   | { k: "book" }
+  | { k: "tracker"; bookId: string }
   | { k: "category"; tracker: TrackerView }
   | { k: "editCategory"; tracker: TrackerView; cat: Category }
-  | { k: "entry"; tracker: TrackerView; kind: "deposit" | "expense" }
-  | { k: "bookSettings"; book: Book };
+  | { k: "entry"; tracker: TrackerView; kind: TxKind; categoryId?: string }
+  | { k: "bookSettings"; bookId: string };
 export type Fmt = { money: (cents: number, sign?: boolean) => string; date: (iso: string) => string };
 
+const ALL: Period = { mode: "all" };
 function periodRange(p: Period): [string, string] {
   if (p.mode === "month") return monthRange(p.ym);
   if (p.mode === "custom") return [p.from, p.to];
@@ -26,12 +30,6 @@ const net = (d: number, e: number) => d - e;
 const timeframe = (b: { startDate: string; endDate: string | null }, f: Fmt) => `${f.date(b.startDate)} – ${b.endDate ? f.date(b.endDate) : "ongoing"}`;
 
 // ---------- icons (inline, stroke) ----------
-const Icon = ({ d, size = 16 }: { d: string; size?: number }) => (
-  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-    <path d={d} />
-  </svg>
-);
-const PLUS = "M12 5v14M5 12h14";
 const CHART = "M3 3v18h18M7 15l4-4 3 3 5-6";
 const BOOK = "M4 19.5A2.5 2.5 0 0 1 6.5 17H20V3H6.5A2.5 2.5 0 0 0 4 5.5zM4 19.5A2.5 2.5 0 0 0 6.5 22H20v-5";
 const WALLET = "M3 8a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM3 10h18M16 15h2";
@@ -39,6 +37,7 @@ const GEAR = "M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM12 2v3M12 19v3M4.2 4.2l2.1 2.1M
 const MOON = "M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z";
 const SUN = "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4";
 const HOME = "M3 10l9-7 9 7v10a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z";
+const TREND = "M3 17l6-6 4 4 8-8M15 7h6v6";
 
 // ---------- title bar (macOS: native buttons over our bar; Windows: our own buttons; Linux: system frame) ----------
 const PLATFORM = /Mac/.test(navigator.userAgent) ? "mac" : /Windows/.test(navigator.userAgent) ? "win" : "other";
@@ -65,40 +64,11 @@ function TitleBar() {
   );
 }
 
-/** Dashboard / Book [/ Tracker]. The tracker level is skipped when it has the book's name (a book's first tracker does). */
-function trail(v: TrackerView, goHome: () => void, goTracker?: () => void) {
-  const same = v.name.toLowerCase() === v.bookName.toLowerCase();
-  return [
-    { label: "Dashboard", onClick: goHome },
-    { label: v.bookName, onClick: same ? goTracker : undefined },
-    ...(same ? [] : [{ label: v.name, onClick: goTracker }]),
-  ];
-}
-
-function Crumbs({ items }: { items: { label: string; onClick?: () => void }[] }) {
-  return (
-    <nav className="crumbs" aria-label="Breadcrumb">
-      {items.map((it, i) => (
-        <Fragment key={i}>
-          {i > 0 && <span aria-hidden="true">/</span>}
-          {it.onClick ? (
-            <button className="link" onClick={it.onClick}>
-              {it.label}
-            </button>
-          ) : (
-            <span>{it.label}</span>
-          )}
-        </Fragment>
-      ))}
-    </nav>
-  );
-}
-
 export default function App() {
   const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
   const [books, setBooks] = useState<Book[]>([]);
   const [view, setView] = useState<View>({ k: "home" });
-  const [period, setPeriod] = useState<Period>({ mode: "month", ym: thisMonth() });
+  const [period, setPeriod] = useState<Period>(ALL);
   const [dialog, setDialog] = useState<Dialog>(null);
   const [rev, setRev] = useState(0);
   const [error, setError] = useState<string | null>(null);
@@ -142,6 +112,7 @@ export default function App() {
     try {
       await api.pushBook(bookId);
       setSync({ busy: false, error: null });
+      notify("Spreadsheet created");
     } catch (e) {
       setSync({ busy: false, error: errText(e) });
       fail(e);
@@ -166,10 +137,10 @@ export default function App() {
     document.documentElement.dataset.theme = isDark ? "dark" : "light";
   }, [isDark]);
 
-  const [homeFrom, homeTo] = monthRange(thisMonth());
+  // The Dashboard and sidebar show each book's whole timeframe.
   useEffect(() => {
-    api.listBooks(homeFrom, homeTo).then(setBooks).catch(fail);
-  }, [rev, homeFrom, homeTo, fail]);
+    api.listBooks("0000-01-01", "9999-12-31").then(setBooks).catch(fail);
+  }, [rev, fail]);
 
   const saveSetting = (key: keyof Settings, value: string) => {
     setSettings((s) => ({ ...s, [key]: value }));
@@ -179,199 +150,212 @@ export default function App() {
     money: (c, sign) => fmtMoney(c, settings.currency, sign),
     date: (iso) => fmtDate(iso, settings.dateFormat),
   };
-  const openTracker = (id: string) => setView({ k: "tracker", id });
+  fmt.date = f.date;
+  fmt.money = (c) => f.money(c);
+
+  const currentTracker = view.k === "tracker" ? view.id : view.k === "items" ? view.trackerId : null;
+  const trackerKind = (id: string) => books.flatMap((b) => b.trackers).find((t) => t.id === id)?.kind;
+  /** Opening a different tracker starts on its whole timeframe. */
+  const openTracker = (id: string) => {
+    if (id !== currentTracker) setPeriod(ALL);
+    setView({ k: "tracker", id });
+  };
   const closeAndRefresh = () => {
     setDialog(null);
     refresh();
   };
+  const dialogBook = dialog?.k === "bookSettings" || dialog?.k === "tracker" ? books.find((b) => b.id === dialog.bookId) : undefined;
 
   return (
     <div className="shell">
-    <TitleBar />
-    <div className="app">
-      <nav className="side" aria-label="Books and trackers">
-        <button className="brand" onClick={() => setView({ k: "home" })}>
-          <span className="brand-mark">
-            <Icon d={CHART} size={18} />
-          </span>
-          Finance Tracker
-        </button>
-        <div className="side-scroll">
-          <button className={view.k === "home" ? "nav-item active" : "nav-item"} onClick={() => setView({ k: "home" })}>
-            <Icon d={HOME} /> Dashboard
+      <TitleBar />
+      <div className="app">
+        <nav className="side" aria-label="Books and trackers">
+          <button className="brand" onClick={() => setView({ k: "home" })}>
+            <span className="brand-mark">
+              <Icon d={CHART} size={18} />
+            </span>
+            Finance Tracker
           </button>
-          <span className="label">Books</span>
-          {books.length === 0 && <span className="muted small" style={{ padding: "0 8px" }}>No books yet.</span>}
-          {books.map((b) => (
-            <div key={b.id} className="book-nav">
-              <div className="book-nav-head">
-                <span className="book-icon">
-                  <Icon d={BOOK} />
-                </span>
-                <span style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
-                  <b style={{ fontSize: 15 }}>{b.name}</b>
-                  <span className="row" style={{ gap: 6 }}>
-                    <span className={b.isGoogle ? "badge google" : "badge local"}>{b.isGoogle ? "Google Sheets" : "On this device"}</span>
-                    <span className="small muted">{timeframe(b, f)}</span>
+          <div className="side-scroll">
+            <button className={view.k === "home" ? "nav-item active" : "nav-item"} onClick={() => setView({ k: "home" })}>
+              <Icon d={HOME} /> Dashboard
+            </button>
+            <span className="label">Books</span>
+            {books.length === 0 && (
+              <span className="muted small" style={{ padding: "0 8px" }}>
+                No books yet.
+              </span>
+            )}
+            {books.map((b) => (
+              <div key={b.id} className="book-nav">
+                <div className="book-nav-head">
+                  <span className="book-icon">
+                    <Icon d={BOOK} />
                   </span>
-                </span>
-              </div>
-              <div className="book-nav-list">
-                {b.trackers.map((t) => {
-                  const active = (view.k === "tracker" && view.id === t.id) || (view.k === "items" && view.trackerId === t.id);
-                  return (
-                    <button key={t.id} className={active ? "nav-item active" : "nav-item"} onClick={() => openTracker(t.id)}>
-                      <Icon d={WALLET} />
+                  <span style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0, flex: 1 }}>
+                    <span className="row between" style={{ flexWrap: "nowrap", gap: 8 }}>
+                      <b style={{ fontSize: 15, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{b.name}</b>
+                      <button className="add-pill" aria-label={`Add a tracker to ${b.name}`} onClick={() => setDialog({ k: "tracker", bookId: b.id })}>
+                        <Icon d={PLUS} size={13} /> Tracker
+                      </button>
+                    </span>
+                    <span className="row" style={{ gap: 6 }}>
+                      <span className={b.isGoogle ? "badge google" : "badge local"}>{b.isGoogle ? "Google Sheets" : "On this device"}</span>
+                      <span className="small muted">{timeframe(b, f)}</span>
+                    </span>
+                  </span>
+                </div>
+                <div className="book-nav-list">
+                  {b.trackers.map((t) => (
+                    <button key={t.id} className={currentTracker === t.id ? "nav-item active" : "nav-item"} onClick={() => openTracker(t.id)}>
+                      <Icon d={t.kind === "networth" ? TREND : WALLET} />
                       {t.name}
                     </button>
-                  );
-                })}
+                  ))}
+                </div>
               </div>
-            </div>
-          ))}
-          <button className="btn dashed big" onClick={() => setDialog({ k: "book" })}>
-            <Icon d={PLUS} /> New book
-          </button>
-        </div>
-        <div className="side-foot">
-          <span className="small muted">Google account</span>
-          {google.email ? (
-            <>
-              <span style={{ fontWeight: 500, overflow: "hidden", textOverflow: "ellipsis" }}>{google.email}</span>
-              <span className="row small" style={{ gap: 6 }}>
-                <span className={sync.busy ? "dot busy" : sync.error ? "dot bad" : "dot ok"} aria-hidden="true" />
-                <span className="muted">{sync.busy ? "Syncing…" : sync.error ? "Sync failed" : "Synced"}</span>
-                {!sync.busy && (
-                  <button className="link small" onClick={() => runSync(true)}>
-                    Sync now
-                  </button>
-                )}
-              </span>
-            </>
-          ) : (
-            <span className="row between">
-              <span style={{ fontWeight: 500 }}>Not connected</span>
-              <button className="link small" onClick={() => setView({ k: "settings" })}>
-                Connect
-              </button>
-            </span>
-          )}
-          <div className="row" style={{ marginTop: 8, flexWrap: "nowrap" }}>
-            <button className={view.k === "settings" ? "nav-item active" : "nav-item"} style={{ flex: 1, border: "1px solid var(--line)" }} onClick={() => setView({ k: "settings" })}>
-              <Icon d={GEAR} /> Settings
-            </button>
-            <button
-              className="icon-btn"
-              aria-label={isDark ? "Switch to light mode" : "Switch to dark mode"}
-              title={isDark ? "Switch to light mode" : "Switch to dark mode"}
-              onClick={() => saveSetting("theme", isDark ? "light" : "dark")}
-            >
-              <Icon d={isDark ? SUN : MOON} size={18} />
+            ))}
+            <button className="btn dashed big" onClick={() => setDialog({ k: "book" })}>
+              <Icon d={PLUS} /> New book
             </button>
           </div>
-        </div>
-      </nav>
+          <div className="side-foot">
+            <span className="small muted">Google account</span>
+            {google.email ? (
+              <>
+                <span style={{ fontWeight: 500, overflow: "hidden", textOverflow: "ellipsis" }}>{google.email}</span>
+                <span className="row small" style={{ gap: 6 }}>
+                  <span className={sync.busy ? "dot busy" : sync.error ? "dot bad" : "dot ok"} aria-hidden="true" />
+                  <span className="muted">{sync.busy ? "Syncing…" : sync.error ? "Sync failed" : "Synced"}</span>
+                  {!sync.busy && (
+                    <button className="link small" onClick={() => runSync(true)}>
+                      Sync now
+                    </button>
+                  )}
+                </span>
+              </>
+            ) : (
+              <span className="row between">
+                <span style={{ fontWeight: 500 }}>Not connected</span>
+                <button className="link small" onClick={() => setView({ k: "settings" })}>
+                  Connect
+                </button>
+              </span>
+            )}
+            <div className="row" style={{ marginTop: 8, flexWrap: "nowrap" }}>
+              <button className={view.k === "settings" ? "nav-item active" : "nav-item"} style={{ flex: 1, border: "1px solid var(--line)" }} onClick={() => setView({ k: "settings" })}>
+                <Icon d={GEAR} /> Settings
+              </button>
+              <button
+                className="icon-btn"
+                aria-label={isDark ? "Switch to light mode" : "Switch to dark mode"}
+                title={isDark ? "Switch to light mode" : "Switch to dark mode"}
+                onClick={() => saveSetting("theme", isDark ? "light" : "dark")}
+              >
+                <Icon d={isDark ? SUN : MOON} size={18} />
+              </button>
+            </div>
+          </div>
+        </nav>
 
-      <main className="main">
-        <div className="page">
-          {view.k === "home" && (
-            <Home books={books} f={f} open={openTracker} onNewBook={() => setDialog({ k: "book" })} connected={!!google.email} busy={sync.busy} onPush={push} />
-          )}
-          {view.k === "tracker" && (
-            <TrackerPage
-              key={view.id}
-              id={view.id}
-              period={period}
-              setPeriod={setPeriod}
-              f={f}
-              rev={rev}
-              fail={fail}
-              refresh={refresh}
-              goHome={() => setView({ k: "home" })}
-              openItems={(categoryId) => setView({ k: "items", trackerId: view.id, categoryId })}
-              onDialog={setDialog}
-            />
-          )}
-          {view.k === "items" && (
-            <ItemsPage
-              trackerId={view.trackerId}
-              categoryId={view.categoryId}
-              period={period}
-              setPeriod={setPeriod}
-              f={f}
-              rev={rev}
-              fail={fail}
-              refresh={refresh}
-              goHome={() => setView({ k: "home" })}
-              goTracker={() => openTracker(view.trackerId)}
-              entryMode={settings.itemEntry}
-              setEntryMode={(m) => saveSetting("itemEntry", m)}
-            />
-          )}
-          {view.k === "settings" && (
-            <SettingsPage
-              settings={settings}
-              saveSetting={saveSetting}
-              books={books}
-              f={f}
-              onOpenBook={(book) => setDialog({ k: "bookSettings", book })}
-              google={google}
-              setGoogle={setGoogle}
-              onImported={(trackerId) => {
-                setRev((r) => r + 1);
-                openTracker(trackerId);
-              }}
-            />
-          )}
-        </div>
-      </main>
+        <main className="main">
+          <div className="page">
+            {view.k === "home" && (
+              <Home books={books} f={f} open={openTracker} onNewBook={() => setDialog({ k: "book" })} connected={!!google.email} busy={sync.busy} onPush={push} />
+            )}
+            {view.k === "tracker" && trackerKind(view.id) === "networth" && (
+              <NetWorthPage key={view.id} id={view.id} f={f} rev={rev} fail={fail} refresh={refresh} goHome={() => setView({ k: "home" })} />
+            )}
+            {view.k === "tracker" && trackerKind(view.id) === "tx" && (
+              <TrackerPage
+                key={view.id}
+                id={view.id}
+                period={period}
+                setPeriod={setPeriod}
+                f={f}
+                rev={rev}
+                fail={fail}
+                refresh={refresh}
+                goHome={() => setView({ k: "home" })}
+                openItems={(categoryId, subs) => setView({ k: "items", trackerId: view.id, categoryId, subs })}
+                onDialog={setDialog}
+              />
+            )}
+            {view.k === "items" && (
+              <ItemsPage
+                key={`${view.categoryId}-${(view.subs ?? []).join()}`}
+                trackerId={view.trackerId}
+                categoryId={view.categoryId}
+                initialSubs={view.subs ?? []}
+                period={period}
+                setPeriod={setPeriod}
+                f={f}
+                rev={rev}
+                fail={fail}
+                refresh={refresh}
+                goHome={() => setView({ k: "home" })}
+                goTracker={() => openTracker(view.trackerId)}
+                entryMode={settings.itemEntry}
+                setEntryMode={(m) => saveSetting("itemEntry", m)}
+              />
+            )}
+            {view.k === "settings" && (
+              <SettingsPage
+                settings={settings}
+                saveSetting={saveSetting}
+                books={books}
+                f={f}
+                onOpenBook={(book) => setDialog({ k: "bookSettings", bookId: book.id })}
+                google={google}
+                setGoogle={setGoogle}
+                onImported={(trackerId) => {
+                  setRev((r) => r + 1);
+                  openTracker(trackerId);
+                }}
+              />
+            )}
+          </div>
+        </main>
 
-      {dialog?.k === "bookSettings" && <BookDialog b={dialog.book} connected={!!google.email} onClose={closeDialog} onChanged={closeAndRefresh} />}
-      {dialog?.k === "editCategory" && <EditCategoryDialog tracker={dialog.tracker} cat={dialog.cat} onClose={closeDialog} onSaved={closeAndRefresh} />}
-      {dialog?.k === "book" && (
-        <NewBookDialog
-          books={books}
-          connected={!!google.email}
-          onClose={closeDialog}
-          onCreated={(id, pushError) => {
-            setDialog(null);
-            refresh();
-            openTracker(id);
-            if (pushError) setError(`The book was saved on this device, but the spreadsheet couldn't be created. ${pushError}`);
-          }}
-        />
-      )}
-      {dialog?.k === "category" && (
-        <NewCategoryDialog
-          tracker={dialog.tracker}
-          onClose={closeDialog}
-          onCreated={() => {
-            setDialog(null);
-            refresh();
-          }}
-        />
-      )}
-      {dialog?.k === "entry" && (
-        <EntryDialog
-          tracker={dialog.tracker}
-          initialKind={dialog.kind}
-          onClose={closeDialog}
-          onSaved={() => {
-            setDialog(null);
-            refresh();
-          }}
-        />
-      )}
+        {dialog?.k === "bookSettings" && dialogBook && (
+          <BookDialog key={dialogBook.id} b={dialogBook} connected={!!google.email} onClose={closeDialog} onChanged={closeAndRefresh} onRefresh={refresh} />
+        )}
+        {dialog?.k === "tracker" && dialogBook && (
+          <NewTrackerDialog
+            book={dialogBook}
+            onClose={closeDialog}
+            onCreated={(id) => {
+              closeAndRefresh();
+              openTracker(id);
+            }}
+          />
+        )}
+        {dialog?.k === "editCategory" && <EditCategoryDialog tracker={dialog.tracker} cat={dialog.cat} onClose={closeDialog} onSaved={closeAndRefresh} />}
+        {dialog?.k === "book" && (
+          <NewBookDialog
+            connected={!!google.email}
+            onClose={closeDialog}
+            onCreated={(id, pushError) => {
+              closeAndRefresh();
+              openTracker(id);
+              if (pushError) setError(`The book was saved on this device, but the spreadsheet couldn't be created. ${pushError}`);
+            }}
+          />
+        )}
+        {dialog?.k === "category" && <NewCategoryDialog tracker={dialog.tracker} onClose={closeDialog} onCreated={closeAndRefresh} />}
+        {dialog?.k === "entry" && <EntryDialog tracker={dialog.tracker} initialKind={dialog.kind} categoryId={dialog.categoryId} onClose={closeDialog} onSaved={closeAndRefresh} />}
 
-      {error && (
-        <div className="toast" role="alert">
-          <span style={{ flex: 1 }}>{error}</span>
-          <button className="link" style={{ color: "inherit" }} onClick={() => setError(null)}>
-            Dismiss
-          </button>
-        </div>
-      )}
-    </div>
+        <Toaster />
+        {error && (
+          <div className="toast" role="alert">
+            <span style={{ flex: 1 }}>{error}</span>
+            <button className="link" style={{ color: "inherit" }} onClick={() => setError(null)}>
+              Dismiss
+            </button>
+          </div>
+        )}
+      </div>
     </div>
   );
 }
@@ -401,7 +385,7 @@ function Home({
         <div>
           <h1 style={{ fontSize: 28 }}>Dashboard</h1>
           <p className="muted" style={{ margin: "4px 0 0" }}>
-            {monthLabel(thisMonth())}
+            Totals for each book's whole timeframe
           </p>
         </div>
         <button className="btn big primary" onClick={onNewBook}>
@@ -412,7 +396,7 @@ function Home({
         <section className="card book-card" style={{ alignItems: "flex-start" }}>
           <h2 style={{ fontSize: 18 }}>Start your first book</h2>
           <p className="muted" style={{ margin: 0 }}>
-            A book holds one or more trackers, such as Checking or Savings, over a timeframe you choose.
+            A book holds one or more trackers, such as Checking and Savings, or one per trip in a Vacations book.
           </p>
           <button className="btn big primary" onClick={onNewBook}>
             <Icon d={PLUS} /> New book
@@ -437,7 +421,25 @@ function Home({
                     ›
                   </span>
                 </span>
-                <Stats d={t.depositsCents} e={t.expensesCents} f={f} />
+                {t.netWorth ? (
+                  <>
+                    <span className="stats">
+                      <Stat label="Net worth" value={f.money(t.netWorth.net)} hint={`${f.money(t.netWorth.change, true)} from last month`} />
+                      <span className="stat" style={{ justifyContent: "flex-end" }}>
+                        <Sparkline values={t.netWorth.series} />
+                      </span>
+                      <Stat label="Assets" cls="dep" value={f.money(t.netWorth.assets)} />
+                      <Stat label="Liabilities" cls="exp" value={f.money(t.netWorth.liabilities)} />
+                    </span>
+                  </>
+                ) : (
+                  <span className="stats">
+                    <Stat label="Deposits" cls="dep" value={f.money(t.depositsCents, true)} />
+                    <Stat label="Expenses" cls="exp" value={f.money(t.expensesCents)} />
+                    <Stat label="Net" value={f.money(net(t.depositsCents, t.expensesCents), true)} />
+                    <Stat label="Balance" value={f.money(t.balanceCents)} hint={t.openingCents ? `Started at ${f.money(t.openingCents)}` : undefined} />
+                  </span>
+                )}
               </button>
             ))}
           </div>
@@ -466,21 +468,12 @@ function Home({
   );
 }
 
-function Stats({ d, e, f }: { d: number; e: number; f: Fmt }) {
+function Stat({ label, value, cls, hint }: { label: string; value: string; cls?: string; hint?: string }) {
   return (
-    <span className="stats">
-      <span className="stat">
-        <span className="small muted">Deposits</span>
-        <b className="dep num">{f.money(d, true)}</b>
-      </span>
-      <span className="stat">
-        <span className="small muted">Expenses</span>
-        <b className="num">{f.money(e)}</b>
-      </span>
-      <span className="stat">
-        <span className="small muted">Net</span>
-        <b className="num">{f.money(net(d, e), true)}</b>
-      </span>
+    <span className="stat">
+      <span className="small muted">{label}</span>
+      <b className={cls ? `num ${cls}` : "num"}>{value}</b>
+      {hint && <span className="small muted">{hint}</span>}
     </span>
   );
 }
@@ -489,17 +482,18 @@ function Stats({ d, e, f }: { d: number; e: number; f: Fmt }) {
 
 function PeriodBar({ period, setPeriod }: { period: Period; setPeriod: (p: Period) => void }) {
   const [from, to] = periodRange(period);
+  const [mFrom, mTo] = monthRange(thisMonth());
   return (
     <div className="row" style={{ gap: 12 }}>
       <div className="seg" role="group" aria-label="Period">
+        <button aria-pressed={period.mode === "all"} onClick={() => setPeriod(ALL)}>
+          Whole timeframe
+        </button>
         <button aria-pressed={period.mode === "month"} onClick={() => setPeriod({ mode: "month", ym: thisMonth() })}>
           Month
         </button>
-        <button aria-pressed={period.mode === "custom"} onClick={() => setPeriod({ mode: "custom", from: monthRange(thisMonth())[0], to: monthRange(thisMonth())[1] })}>
+        <button aria-pressed={period.mode === "custom"} onClick={() => setPeriod({ mode: "custom", from: mFrom, to: mTo })}>
           Custom range
-        </button>
-        <button aria-pressed={period.mode === "all"} onClick={() => setPeriod({ mode: "all" })}>
-          Whole timeframe
         </button>
       </div>
       {period.mode === "month" && (
@@ -515,9 +509,13 @@ function PeriodBar({ period, setPeriod }: { period: Period; setPeriod: (p: Perio
       )}
       {period.mode === "custom" && (
         <div className="row" style={{ gap: 8 }}>
-          <input type="date" aria-label="From" value={from} max={to} onChange={(e) => e.target.value && setPeriod({ mode: "custom", from: e.target.value, to })} />
+          <div style={{ width: 170 }}>
+            <DateField value={from} max={to} ariaLabel="From" onChange={(v) => setPeriod({ mode: "custom", from: v, to })} />
+          </div>
           <span className="muted">to</span>
-          <input type="date" aria-label="To" value={to} min={from} onChange={(e) => e.target.value && setPeriod({ mode: "custom", from, to: e.target.value })} />
+          <div style={{ width: 170 }}>
+            <DateField value={to} min={from} ariaLabel="To" onChange={(v) => setPeriod({ mode: "custom", from, to: v })} />
+          </div>
         </div>
       )}
     </div>
@@ -541,13 +539,16 @@ function useTracker(id: string, period: Period, rev: number, fail: (e: unknown) 
   return view;
 }
 
-function TrackerPage(props: PageProps & { id: string; openItems: (categoryId: string) => void; onDialog: (d: Dialog) => void }) {
+function TrackerPage(props: PageProps & { id: string; openItems: (categoryId: string, subs?: string[]) => void; onDialog: (d: Dialog) => void }) {
   const { id, period, setPeriod, f, rev, fail, refresh, goHome, openItems, onDialog } = props;
   const v = useTracker(id, period, rev, fail);
   const [open, setOpen] = useState<Record<string, boolean>>({});
   const [editing, setEditing] = useState(false);
+  const [editTx, setEditTx] = useState<string | null>(null);
   if (!v) return null;
   const addCategory = () => onDialog({ k: "category", tracker: v });
+  const addEntry = (kind: TxKind, categoryId?: string) => onDialog({ k: "entry", tracker: v, kind, categoryId });
+  const end = periodRange(period)[1];
 
   return (
     <>
@@ -556,10 +557,10 @@ function TrackerPage(props: PageProps & { id: string; openItems: (categoryId: st
         <div className="row between">
           <h1 style={{ fontSize: 28 }}>{v.name}</h1>
           <div className="row">
-            <button className="btn big outline-blue" onClick={() => onDialog({ k: "entry", tracker: v, kind: "deposit" })}>
+            <button className="btn big kind-btn k-dep" onClick={() => addEntry("deposit")}>
               + Deposit
             </button>
-            <button className="btn big primary" onClick={() => onDialog({ k: "entry", tracker: v, kind: "expense" })}>
+            <button className="btn big kind-btn k-exp" onClick={() => addEntry("expense")}>
               + Expense
             </button>
           </div>
@@ -575,11 +576,16 @@ function TrackerPage(props: PageProps & { id: string; openItems: (categoryId: st
         </div>
         <div className="card tile">
           <span className="small muted">Expenses</span>
-          <b className="num">{f.money(v.expensesCents)}</b>
+          <b className="exp num">{f.money(v.expensesCents)}</b>
         </div>
         <div className="card tile">
           <span className="small muted">Net</span>
           <b className="num">{f.money(net(v.depositsCents, v.expensesCents), true)}</b>
+        </div>
+        <div className="card tile">
+          <span className="small muted">{period.mode === "all" ? "Balance" : `Balance on ${f.date(end)}`}</span>
+          <b className="num">{f.money(v.balanceCents)}</b>
+          <span className="small muted">Started at {f.money(v.openingCents)}</span>
         </div>
       </div>
 
@@ -616,7 +622,10 @@ function TrackerPage(props: PageProps & { id: string; openItems: (categoryId: st
               editing={editing}
               expanded={!!open[c.id]}
               onToggle={() => setOpen({ ...open, [c.id]: !open[c.id] })}
-              onOpen={() => (editing ? onDialog({ k: "editCategory", tracker: v, cat: c }) : openItems(c.id))}
+              onOpen={(subs) => (editing ? onDialog({ k: "editCategory", tracker: v, cat: c }) : openItems(c.id, subs))}
+              onEdit={() => onDialog({ k: "editCategory", tracker: v, cat: c })}
+              onAdd={(categoryId) => addEntry(c.expensesCents === 0 && c.depositsCents > 0 ? "deposit" : "expense", categoryId)}
+              refresh={refresh}
             />
           ))}
         </section>
@@ -626,9 +635,15 @@ function TrackerPage(props: PageProps & { id: string; openItems: (categoryId: st
             <h2>Recent entries</h2>
           </div>
           {v.recent.length === 0 && <div className="empty">Nothing logged in this period.</div>}
-          {v.recent.map((t) => (
-            <EntryRow key={t.id} t={t} f={f} fail={fail} refresh={refresh} />
-          ))}
+          {v.recent.map((t) =>
+            editTx === t.id ? (
+              <div key={t.id} className="entry editing">
+                <QuickEdit t={t} v={v} targets={entryTargets(v.categories)} onDone={() => setEditTx(null)} refresh={refresh} />
+              </div>
+            ) : (
+              <EntryRow key={t.id} t={t} f={f} fail={fail} refresh={refresh} onEdit={() => setEditTx(t.id)} />
+            ),
+          )}
         </section>
       </div>
     </>
@@ -637,99 +652,223 @@ function TrackerPage(props: PageProps & { id: string; openItems: (categoryId: st
 
 function amountOf(c: { depositsCents: number; expensesCents: number }, f: Fmt) {
   // Show deposits for income-style categories, otherwise what was spent.
-  return c.expensesCents === 0 && c.depositsCents > 0
-    ? { text: f.money(c.depositsCents, true), cls: "num dep" }
-    : { text: f.money(c.expensesCents), cls: "num" };
+  return c.expensesCents === 0 && c.depositsCents > 0 ? { text: f.money(c.depositsCents, true), cls: "num dep" } : { text: f.money(c.expensesCents), cls: "num exp" };
 }
 
-function CategoryRow({ c, f, editing, expanded, onToggle, onOpen }: { c: Category; f: Fmt; editing: boolean; expanded: boolean; onToggle: () => void; onOpen: () => void }) {
+function CategoryRow({
+  c,
+  f,
+  editing,
+  expanded,
+  onToggle,
+  onOpen,
+  onEdit,
+  onAdd,
+  refresh,
+}: {
+  c: Category;
+  f: Fmt;
+  editing: boolean;
+  expanded: boolean;
+  onToggle: () => void;
+  onOpen: (subs?: string[]) => void;
+  onEdit: () => void;
+  onAdd: (categoryId: string) => void;
+  refresh: () => void;
+}) {
   const a = amountOf(c, f);
   if (editing)
     return (
-      <button className="cat-row" onClick={onOpen}>
+      <button className="cat-row" onClick={() => onOpen()}>
         <span style={{ flex: 1, display: "flex", alignItems: "center", gap: 8, minWidth: 0, flexWrap: "wrap" }}>
           <span style={{ fontWeight: 500 }}>{c.name}</span>
-          <span className="small muted">
-            {c.kind === "subs" ? c.subs.map((s) => s.name).join(", ") : c.kind === "itemized" ? "Itemized" : "Simple"}
-          </span>
+          <span className="small muted">{c.kind === "subs" ? c.subs.map((s) => s.name).join(", ") : c.kind === "itemized" ? "Itemized" : "Simple"}</span>
         </span>
         <span className="link">Edit</span>
       </button>
     );
   const hasSubs = c.kind === "subs";
   return (
-    <div>
-      <div className="row" style={{ gap: 0, flexWrap: "nowrap" }}>
-        <button className="cat-row" onClick={hasSubs ? onToggle : onOpen} aria-expanded={hasSubs ? expanded : undefined}>
+    <div className="cat">
+      <div className="cat-line">
+        <button className="cat-row" onClick={hasSubs ? onToggle : () => onOpen()} aria-expanded={hasSubs ? expanded : undefined}>
           <span style={{ flex: 1, display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
             <span style={{ fontWeight: 500 }}>{c.name}</span>
             {c.kind === "itemized" && <span className="badge itemized">Itemized · {c.count}</span>}
+            {hasSubs && <span className="small muted">{c.subs.length} subcategories</span>}
           </span>
           <b className={a.cls}>{a.text}</b>
           <span className="muted" style={{ width: 16 }} aria-hidden="true">
             {hasSubs ? (expanded ? "▾" : "▸") : "›"}
           </span>
         </button>
+        {!hasSubs && (
+          <button className="add-btn" aria-label={`Add an entry to ${c.name}`} title={`Add to ${c.name}`} onClick={() => onAdd(c.id)}>
+            <Icon d={PLUS} size={15} />
+          </button>
+        )}
       </div>
       {hasSubs && expanded && (
         <div className="subs">
-          {c.subs.map((s) => (
-            <div key={s.id} className="row between">
-              <span>{s.name}</span>
-              <span className={amountOf(s, f).cls}>{amountOf(s, f).text}</span>
-            </div>
-          ))}
-          <button className="link" style={{ alignSelf: "flex-start", fontSize: 13 }} onClick={onOpen}>
-            See all {c.name} entries
-          </button>
+          {c.subs.map((s) => {
+            const sa = amountOf(s, f);
+            return (
+              <div key={s.id} className="sub-line">
+                <button className="sub-name" onClick={() => onOpen([s.id])} title={`See ${s.name} entries`}>
+                  {s.name}
+                </button>
+                <span className={sa.cls}>{sa.text}</span>
+                <button className="add-btn sm" aria-label={`Add an entry to ${c.name} · ${s.name}`} title={`Add to ${s.name}`} onClick={() => onAdd(s.id)}>
+                  <Icon d={PLUS} size={14} />
+                </button>
+              </div>
+            );
+          })}
+          <SubAdd c={c} refresh={refresh} />
+          <div className="row" style={{ gap: 16 }}>
+            <button className="link" style={{ fontSize: 13 }} onClick={() => onOpen()}>
+              See all {c.name} entries
+            </button>
+            <button className="link" style={{ fontSize: 13 }} onClick={onEdit}>
+              Edit
+            </button>
+          </div>
         </div>
       )}
     </div>
   );
 }
 
-function EntryRow({ t, f, fail, refresh, showCategory = true }: { t: Tx; f: Fmt; fail: (e: unknown) => void; refresh: () => void; showCategory?: boolean }) {
+/** Inline "+ Add subcategory" under an expanded category. */
+function SubAdd({ c, refresh }: { c: Category; refresh: () => void }) {
+  const [name, setName] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const add = async () => {
+    if (!name.trim()) return setError("Type a name first");
+    try {
+      await api.saveCategory(c.id, c.name, "subs", [...c.subs.map((s) => ({ id: s.id, name: s.name })), { id: null, name }]);
+      notify(`Subcategory added · ${name.trim()}`);
+      setName("");
+      setError(null);
+      refresh();
+    } catch (e) {
+      setError(errText(e));
+    }
+  };
+  return (
+    <div className="sub-add">
+      <input
+        aria-label={`New subcategory in ${c.name}`}
+        placeholder="+ Add subcategory"
+        value={name}
+        onChange={(e) => {
+          setName(e.target.value);
+          setError(null);
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            add();
+          }
+        }}
+      />
+      {name && (
+        <button className="btn" onClick={add}>
+          Add
+        </button>
+      )}
+      {error && <span className="field-error">{error}</span>}
+    </div>
+  );
+}
+
+function DeleteButton({ t, fail, refresh }: { t: Tx; fail: (e: unknown) => void; refresh: () => void }) {
   const [confirm, setConfirm] = useState(false);
-  const del = () => api.deleteTransaction(t.id).then(refresh).catch(fail);
+  const del = () =>
+    api
+      .deleteTransaction(t.id)
+      .then(() => {
+        notify("Entry deleted");
+        refresh();
+      })
+      .catch(fail);
+  return confirm ? (
+    <span className="row" style={{ flexWrap: "nowrap", gap: 6 }}>
+      <button className="btn danger" onClick={del}>
+        Delete
+      </button>
+      <button className="btn" onClick={() => setConfirm(false)}>
+        Keep
+      </button>
+    </span>
+  ) : (
+    <button className="link quiet" onClick={() => setConfirm(true)} aria-label={`Delete ${t.description || "entry"}`}>
+      Delete
+    </button>
+  );
+}
+
+function EntryRow({ t, f, fail, refresh, onEdit }: { t: Tx; f: Fmt; fail: (e: unknown) => void; refresh: () => void; onEdit: () => void }) {
   return (
     <div className="entry">
       <span style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
         <span style={{ fontWeight: 500 }}>{t.description || (t.kind === "deposit" ? "Deposit" : "Expense")}</span>
         <span className="small muted">
-          {f.date(t.date)}
-          {showCategory ? ` · ${t.categoryName}` : ""}
-          {t.note ? ` · ${t.note}` : ""}
+          {f.date(t.date)} · {t.categoryName}
         </span>
       </span>
       <span className="row" style={{ flexWrap: "nowrap" }}>
-        <b className={t.kind === "deposit" ? "num dep" : "num"}>{f.money(t.amountCents * (t.kind === "deposit" ? 1 : -1), t.kind === "deposit")}</b>
-        {confirm ? (
-          <>
-            <button className="btn danger" onClick={del}>
-              Delete
-            </button>
-            <button className="btn" onClick={() => setConfirm(false)}>
-              Keep
-            </button>
-          </>
-        ) : (
-          <button className="link" style={{ color: "var(--muted)", fontSize: 13 }} onClick={() => setConfirm(true)} aria-label={`Delete ${t.description || "entry"}`}>
-            Delete
-          </button>
-        )}
+        <b className={t.kind === "deposit" ? "num dep" : "num exp"}>{f.money(t.amountCents * (t.kind === "deposit" ? 1 : -1), true)}</b>
+        <button className="link quiet" onClick={onEdit} aria-label={`Edit ${t.description || "entry"}`}>
+          Edit
+        </button>
+        <DeleteButton t={t} fail={fail} refresh={refresh} />
       </span>
     </div>
+  );
+}
+
+/** Inline edit of one entry: same fields and checks as adding. */
+function QuickEdit({ t, v, targets, onDone, refresh, lockKind }: { t: Tx; v: TrackerView; targets: Target[]; onDone: () => void; refresh: () => void; lockKind?: boolean }) {
+  return (
+    <EntryForm
+      layout="row"
+      trackerId={v.id}
+      targets={targets}
+      min={v.startDate}
+      max={v.endDate ?? undefined}
+      lockKind={lockKind}
+      initial={{ kind: t.kind, date: t.date, categoryId: t.categoryId, amount: (t.amountCents / 100).toFixed(2), description: t.description }}
+      submitLabel="Save"
+      autoFocus
+      onCancel={onDone}
+      onSubmit={async (entry) => {
+        await api.updateTransaction(t.id, entry);
+        notify("Entry updated");
+        onDone();
+        refresh();
+      }}
+    />
   );
 }
 
 // ---------- Category entries (itemized and regular) ----------
 
 function ItemsPage(
-  props: PageProps & { trackerId: string; categoryId: string; goTracker: () => void; entryMode: Settings["itemEntry"]; setEntryMode: (m: Settings["itemEntry"]) => void },
+  props: PageProps & {
+    trackerId: string;
+    categoryId: string;
+    initialSubs: string[];
+    goTracker: () => void;
+    entryMode: Settings["itemEntry"];
+    setEntryMode: (m: Settings["itemEntry"]) => void;
+  },
 ) {
-  const { trackerId, categoryId, period, setPeriod, f, rev, fail, refresh, goHome, goTracker, entryMode, setEntryMode } = props;
+  const { trackerId, categoryId, initialSubs, period, setPeriod, f, rev, fail, refresh, goHome, goTracker, entryMode, setEntryMode } = props;
   const v = useTracker(trackerId, period, rev, fail);
   const [items, setItems] = useState<Tx[]>([]);
+  const [sel, setSel] = useState<string[]>(initialSubs);
+  const [editTx, setEditTx] = useState<string | null>(null);
   const [from, to] = periodRange(period);
   useEffect(() => {
     api.categoryItems(categoryId, from, to).then(setItems).catch(fail);
@@ -738,6 +877,18 @@ function ItemsPage(
   const cat = v?.categories.find((c) => c.id === categoryId);
   if (!v || !cat) return null;
   const itemized = cat.kind === "itemized";
+  const hasSubs = cat.kind === "subs";
+  const shown = hasSubs && sel.length ? items.filter((t) => sel.includes(t.categoryId)) : items;
+  const sum = (list: Tx[]) => ({
+    depositsCents: list.filter((t) => t.kind === "deposit").reduce((a, t) => a + t.amountCents, 0),
+    expensesCents: list.filter((t) => t.kind === "expense").reduce((a, t) => a + t.amountCents, 0),
+  });
+  const total = amountOf(sum(shown), f);
+  const selNames = cat.subs.filter((s) => sel.includes(s.id)).map((s) => s.name);
+  const targets: Target[] = hasSubs ? cat.subs.map((s) => ({ id: s.id, label: s.name, itemized: false })) : [{ id: cat.id, label: cat.name, itemized }];
+  const firstTarget = hasSubs ? (sel[0] ?? cat.subs[0]?.id ?? "") : cat.id;
+  const defaultKind: TxKind = cat.expensesCents === 0 && cat.depositsCents > 0 ? "deposit" : "expense";
+  const toggle = (id: string) => setSel((s) => (s.includes(id) ? s.filter((x) => x !== id) : [...s, id]));
 
   return (
     <>
@@ -748,7 +899,8 @@ function ItemsPage(
             <h1 style={{ fontSize: 28 }}>{cat.name}</h1>
             {itemized && <span className="badge itemized">Itemized</span>}
             <span className="muted">
-              {items.length} {itemized ? "items" : "entries"} · {amountOf(cat, f).text}
+              {shown.length} {itemized ? (shown.length === 1 ? "item" : "items") : shown.length === 1 ? "entry" : "entries"} · <span className={total.cls}>{total.text}</span>
+              {selNames.length > 0 && ` in ${selNames.join(", ")}`}
             </span>
           </div>
           {itemized && (
@@ -766,19 +918,58 @@ function ItemsPage(
 
       <PeriodBar period={period} setPeriod={setPeriod} />
 
-      {itemized && entryMode === "grid" ? <ItemGrid view={v} cat={cat} f={f} onSaved={refresh} /> : <AddInline view={v} cat={cat} refresh={refresh} />}
+      {hasSubs && (
+        <div className="chips" role="group" aria-label="Filter by subcategory">
+          <button className="chip-btn" aria-pressed={sel.length === 0} onClick={() => setSel([])}>
+            All <span className="chip-total">{amountOf(sum(items), f).text}</span>
+          </button>
+          {cat.subs.map((s) => (
+            <button key={s.id} className="chip-btn" aria-pressed={sel.includes(s.id)} onClick={() => toggle(s.id)}>
+              {s.name} <span className="chip-total">{amountOf(sum(items.filter((t) => t.categoryId === s.id)), f).text}</span>
+            </button>
+          ))}
+        </div>
+      )}
+
+      {itemized && entryMode === "grid" ? (
+        <ItemGrid view={v} cat={cat} f={f} onSaved={refresh} />
+      ) : (
+        <section className="card" aria-label={itemized ? "Add item" : "Add entry"}>
+          <EntryForm
+            key={firstTarget}
+            layout="row"
+            trackerId={v.id}
+            targets={targets}
+            categoryLabel="Subcategory"
+            lockKind={itemized}
+            min={v.startDate}
+            max={v.endDate ?? undefined}
+            initial={{ kind: itemized ? "expense" : defaultKind, date: defaultDate(v.startDate, v.endDate), categoryId: firstTarget, amount: "", description: "" }}
+            submitLabel={itemized ? "Add item" : "Add entry"}
+            resetAfter
+            onSubmit={async (entry) => {
+              await api.addTransaction(entry);
+              notify(entryNotice(entry.kind, entry.amountCents));
+              refresh();
+            }}
+          />
+        </section>
+      )}
 
       <section className="card panel" aria-label="Entries">
-        {items.length === 0 && <div className="empty" style={{ borderTop: 0 }}>Nothing logged in this period.</div>}
-        {items.length > 0 && (
+        {shown.length === 0 && (
+          <div className="empty" style={{ borderTop: 0 }}>
+            Nothing logged {sel.length ? `in ${selNames.join(", ")} ` : ""}in this period.
+          </div>
+        )}
+        {shown.length > 0 && (
           <div className="table-box">
             <table style={{ minWidth: 560 }}>
               <thead>
                 <tr>
                   <th>Date</th>
-                  <th>{itemized ? "Item" : "Description"}</th>
-                  {cat.kind === "subs" && <th>Subcategory</th>}
-                  <th>Note</th>
+                  <th>Description</th>
+                  {hasSubs && <th>Subcategory</th>}
                   <th style={{ textAlign: "right" }}>Amount</th>
                   <th>
                     <span className="sr-only">Actions</span>
@@ -786,136 +977,38 @@ function ItemsPage(
                 </tr>
               </thead>
               <tbody>
-                {items.map((t) => (
-                  <ItemRow key={t.id} t={t} f={f} itemized={itemized} showSub={cat.kind === "subs"} fail={fail} refresh={refresh} />
-                ))}
+                {shown.map((t) =>
+                  editTx === t.id ? (
+                    <tr key={t.id} className="editing">
+                      <td colSpan={hasSubs ? 5 : 4} style={{ padding: 0 }}>
+                        <QuickEdit t={t} v={v} targets={targets} lockKind={itemized} onDone={() => setEditTx(null)} refresh={refresh} />
+                      </td>
+                    </tr>
+                  ) : (
+                    <tr key={t.id}>
+                      <td style={{ whiteSpace: "nowrap", color: "var(--text-2)" }}>{f.date(t.date)}</td>
+                      <td style={{ fontWeight: 500 }}>{t.description || <span className="muted">{itemized ? "Item" : "—"}</span>}</td>
+                      {hasSubs && <td>{t.categoryName.split(" · ")[1] ?? ""}</td>}
+                      <td style={{ textAlign: "right" }}>
+                        <b className={t.kind === "deposit" ? "num dep" : "num exp"}>{t.kind === "deposit" ? f.money(t.amountCents, true) : f.money(t.amountCents)}</b>
+                      </td>
+                      <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
+                        <span className="row" style={{ justifyContent: "flex-end", flexWrap: "nowrap" }}>
+                          <button className="link quiet" onClick={() => setEditTx(t.id)} aria-label={`Edit ${t.description || "entry"}`}>
+                            Edit
+                          </button>
+                          <DeleteButton t={t} fail={fail} refresh={refresh} />
+                        </span>
+                      </td>
+                    </tr>
+                  ),
+                )}
               </tbody>
             </table>
           </div>
         )}
       </section>
     </>
-  );
-}
-
-function ItemRow({ t, f, itemized, showSub, fail, refresh }: { t: Tx; f: Fmt; itemized: boolean; showSub: boolean; fail: (e: unknown) => void; refresh: () => void }) {
-  const [confirm, setConfirm] = useState(false);
-  return (
-    <tr>
-      <td style={{ whiteSpace: "nowrap", color: "var(--text-2)" }}>{f.date(t.date)}</td>
-      <td style={{ fontWeight: 500 }}>{t.description || <span className="muted">{itemized ? "Item" : "—"}</span>}</td>
-      {showSub && <td>{t.categoryName.split(" · ")[1] ?? ""}</td>}
-      <td className="muted">{t.note}</td>
-      <td style={{ textAlign: "right" }}>
-        <b className={t.kind === "deposit" ? "num dep" : "num"}>{t.kind === "deposit" ? f.money(t.amountCents, true) : f.money(t.amountCents)}</b>
-      </td>
-      <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
-        {confirm ? (
-          <span className="row" style={{ justifyContent: "flex-end", flexWrap: "nowrap" }}>
-            <button className="btn danger" onClick={() => api.deleteTransaction(t.id).then(refresh).catch(fail)}>
-              Delete
-            </button>
-            <button className="btn" onClick={() => setConfirm(false)}>
-              Keep
-            </button>
-          </span>
-        ) : (
-          <button className="link" style={{ color: "var(--muted)", fontSize: 13 }} onClick={() => setConfirm(true)} aria-label={`Delete ${t.description || "entry"}`}>
-            Delete
-          </button>
-        )}
-      </td>
-    </tr>
-  );
-}
-
-function AddInline({ view, cat, refresh }: { view: TrackerView; cat: Category; refresh: () => void }) {
-  const itemized = cat.kind === "itemized";
-  const [kind, setKind] = useState<"deposit" | "expense">(cat.expensesCents === 0 && cat.depositsCents > 0 ? "deposit" : "expense");
-  const [date, setDate] = useState(defaultDate(view.startDate, view.endDate));
-  const [sub, setSub] = useState(cat.subs[0]?.id ?? "");
-  const [desc, setDesc] = useState("");
-  const [amount, setAmount] = useState("");
-  const [note, setNote] = useState("");
-  const [error, setError] = useState<string | null>(null);
-
-  const submit = async (e: FormEvent) => {
-    e.preventDefault();
-    const cents = parseCents(amount);
-    if (cents === null) return setError("Enter an amount like 12.50");
-    try {
-      await api.addTransaction({
-        trackerId: view.id,
-        categoryId: cat.kind === "subs" ? sub : cat.id,
-        date,
-        kind: itemized ? "expense" : kind,
-        amountCents: cents,
-        description: desc,
-        note,
-      });
-      setDesc("");
-      setAmount("");
-      setNote("");
-      setError(null);
-      refresh();
-    } catch (err) {
-      setError(errText(err));
-    }
-  };
-
-  return (
-    <form className="card" onSubmit={submit} aria-label={itemized ? "Add item" : "Add entry"}>
-      <div className="form-row">
-        {!itemized && (
-          <div className="seg" role="group" aria-label="Type">
-            <button type="button" aria-pressed={kind === "expense"} onClick={() => setKind("expense")}>
-              Expense
-            </button>
-            <button type="button" aria-pressed={kind === "deposit"} onClick={() => setKind("deposit")}>
-              Deposit
-            </button>
-          </div>
-        )}
-        <label className="field" style={{ flex: "0 1 160px" }}>
-          Date
-          <input type="date" required value={date} min={view.startDate} max={view.endDate ?? undefined} onChange={(e) => setDate(e.target.value)} />
-        </label>
-        {cat.kind === "subs" && (
-          <label className="field" style={{ flex: "0 1 160px" }}>
-            Subcategory
-            <select value={sub} onChange={(e) => setSub(e.target.value)}>
-              {cat.subs.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.name}
-                </option>
-              ))}
-            </select>
-          </label>
-        )}
-        <label className="field" style={{ flex: "2 1 180px" }}>
-          {itemized ? "Item (optional)" : "Description (optional)"}
-          <input value={desc} onChange={(e) => setDesc(e.target.value)} placeholder="What was it?" />
-        </label>
-        <label className="field" style={{ flex: "0 1 120px" }}>
-          {itemized ? "Cost" : "Amount"}
-          <input inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="0.00" />
-        </label>
-        <label className="field" style={{ flex: "2 1 180px" }}>
-          Note (optional)
-          <input value={note} onChange={(e) => setNote(e.target.value)} placeholder="Add a note" />
-        </label>
-        <button type="submit" className="btn big primary">
-          {itemized ? "Add item" : "Add entry"}
-        </button>
-      </div>
-      {error && (
-        <div style={{ padding: "0 20px 16px" }}>
-          <p role="alert" className="form-error">
-            {error}
-          </p>
-        </div>
-      )}
-    </form>
   );
 }
 

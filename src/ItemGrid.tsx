@@ -3,11 +3,12 @@ import { api, errText, parseCents, parseDateLoose } from "./api";
 import type { Category, TrackerView } from "./api";
 import type { Fmt } from "./App";
 import { defaultDate } from "./Dialogs";
+import { CalendarButton, notify } from "./ui";
 
-type Row = { date: string; item: string; cost: string; note: string };
-const COLS = ["date", "item", "cost", "note"] as const;
-const LABELS = { date: "Date", item: "Item", cost: "Cost", note: "Note" };
-const blank = (): Row => ({ date: "", item: "", cost: "", note: "" });
+type Row = { date: string; item: string; cost: string };
+const COLS = ["date", "item", "cost"] as const;
+const LABELS = { date: "Date", item: "Description", cost: "Cost" };
+const blank = (): Row => ({ date: "", item: "", cost: "" });
 const startRows = () => [blank(), blank(), blank()];
 const filled = (r: Row) => COLS.some((k) => r[k].trim());
 
@@ -15,7 +16,6 @@ const filled = (r: Row) => COLS.some((k) => r[k].trim());
 export function ItemGrid({ view, cat, f, onSaved }: { view: TrackerView; cat: Category; f: Fmt; onSaved: () => void }) {
   const [rows, setRows] = useState<Row[]>(startRows);
   const [error, setError] = useState<string | null>(null);
-  const [saved, setSaved] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const fallback = defaultDate(view.startDate, view.endDate);
 
@@ -23,7 +23,6 @@ export function ItemGrid({ view, cat, f, onSaved }: { view: TrackerView; cat: Ca
   const update = (rs: Row[]) => {
     setRows(filled(rs[rs.length - 1]) ? [...rs, blank()] : rs);
     setError(null);
-    setSaved(null);
   };
   const set = (i: number, k: keyof Row, v: string) => update(rows.map((r, j) => (j === i ? { ...r, [k]: v } : r)));
 
@@ -73,12 +72,11 @@ export function ItemGrid({ view, cat, f, onSaved }: { view: TrackerView; cat: Ca
           kind: "expense" as const,
           amountCents: parsed[i].cents!,
           description: rows[i].item,
-          note: rows[i].note,
         })),
       );
       setRows(startRows());
       setError(null);
-      setSaved(`${n} ${n === 1 ? "item" : "items"} saved`);
+      notify(`${n} ${n === 1 ? "item" : "items"} saved · ${f.money(total)}`);
       onSaved();
     } catch (err) {
       // Backend numbers rows among the saved ones; map back to grid row numbers.
@@ -91,16 +89,15 @@ export function ItemGrid({ view, cat, f, onSaved }: { view: TrackerView; cat: Ca
   return (
     <section className="card" aria-label="Quick grid">
       <div className="grid-help small muted">
-        Type, or paste rows from Excel or Google Sheets. Only cost is required. A blank date means {f.date(fallback)}.
+        Type, or paste rows from Excel or Google Sheets. Only <b>Cost</b> is required. A blank date means {f.date(fallback)}.
       </div>
       <div className="table-box">
         <table className="sheet">
           <colgroup>
             <col style={{ width: 44 }} />
-            <col style={{ width: 150 }} />
+            <col style={{ width: 190 }} />
             <col />
-            <col style={{ width: 120 }} />
-            <col style={{ width: "28%" }} />
+            <col style={{ width: 140 }} />
           </colgroup>
           <thead>
             <tr>
@@ -108,6 +105,7 @@ export function ItemGrid({ view, cat, f, onSaved }: { view: TrackerView; cat: Ca
               {COLS.map((k) => (
                 <th key={k} style={k === "cost" ? { textAlign: "right" } : undefined}>
                   {LABELS[k]}
+                  {k === "cost" && <span className="req-tag">Required</span>}
                 </th>
               ))}
             </tr>
@@ -121,7 +119,7 @@ export function ItemGrid({ view, cat, f, onSaved }: { view: TrackerView; cat: Ca
                   {COLS.map((k, col) => {
                     const invalid = isLive && ((k === "cost" && parsed[i].cents === null) || (k === "date" && parsed[i].date === null));
                     return (
-                      <td key={k} className={invalid ? "bad" : undefined}>
+                      <td key={k} className={[invalid && "bad", k === "cost" && "req-cell", k === "date" && "date-cell"].filter(Boolean).join(" ") || undefined}>
                         <input
                           data-cell={`${i}-${col}`}
                           aria-label={`Row ${i + 1} ${LABELS[k]}`}
@@ -134,6 +132,15 @@ export function ItemGrid({ view, cat, f, onSaved }: { view: TrackerView; cat: Ca
                           onPaste={(e) => onPaste(e, i, col)}
                           onKeyDown={(e) => onKey(e, i, col)}
                         />
+                        {k === "date" && (
+                          <CalendarButton
+                            label={`Pick a date for row ${i + 1}`}
+                            value={parsed[i].date ?? fallback}
+                            min={view.startDate}
+                            max={view.endDate ?? undefined}
+                            onPick={(d) => set(i, "date", f.date(d))}
+                          />
+                        )}
                       </td>
                     );
                   })}
@@ -145,15 +152,14 @@ export function ItemGrid({ view, cat, f, onSaved }: { view: TrackerView; cat: Ca
       </div>
       <div className="grid-foot">
         <span className="muted">
-          {okCount} {okCount === 1 ? "item" : "items"} · <b className="num" style={{ color: "var(--ink)" }}>{f.money(total)}</b>
+          {okCount} {okCount === 1 ? "item" : "items"} · <b className="num exp">{f.money(total)}</b>
           {bad.length > 0 && <span style={{ color: "var(--danger)" }}> · {bad.length} need fixing</span>}
-          {saved && <span className="dep"> · {saved}</span>}
         </span>
         <span className="row">
           <button className="btn" onClick={() => update(startRows())} disabled={busy}>
             Clear
           </button>
-          <button className="btn primary" onClick={save} disabled={busy}>
+          <button className="btn primary kind-btn k-exp" onClick={save} disabled={busy}>
             {okCount ? `Save ${okCount} ${okCount === 1 ? "item" : "items"}` : "Save items"}
           </button>
         </span>

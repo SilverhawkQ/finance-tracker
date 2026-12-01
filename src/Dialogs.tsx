@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
-import { api, errText, openSheet, parseCents, today } from "./api";
-import type { Book, Category, Kind, SubEdit, TrackerView } from "./api";
+import { api, centsToInput, errText, openSheet, parseSignedCents, today } from "./api";
+import type { Book, Category, Kind, SubEdit, TrackerKind, TrackerSummary, TrackerView } from "./api";
+import { DateField, EntryForm, FieldError, fmt, Label, notify, type Target, type TxKind } from "./ui";
 
 export function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
   useEffect(() => {
@@ -50,37 +51,76 @@ export function defaultDate(start: string, end: string | null) {
 
 const plural = (n: number, one: string, many = one + "s") => `${n} ${n === 1 ? one : many}`;
 
-// ---------- New book / tracker ----------
+/** Optional signed money input for starting balances. */
+function OpeningField({ value, setValue, error }: { value: string; setValue: (v: string) => void; error?: string | null }) {
+  return (
+    <label className="field">
+      <Label text="Starting balance" opt />
+      <input inputMode="decimal" value={value} aria-invalid={!!error} onChange={(e) => setValue(e.target.value)} placeholder="0.00" />
+      {error ? <FieldError msg={error} /> : <span className="hint">Money already in the account on the start date. Use a minus sign for money owed.</span>}
+    </label>
+  );
+}
+
+/** Transactions (deposits and expenses) or asset tracking (account values per month). */
+function KindChoice({ kind, setKind }: { kind: TrackerKind; setKind: (k: TrackerKind) => void }) {
+  return (
+    <div className="field">
+      <Label text="Tracker type" req />
+      <div className="choices">
+        <button type="button" className="choice" aria-pressed={kind === "tx"} onClick={() => setKind("tx")}>
+          <b style={{ color: "var(--ink)" }}>Transactions</b>
+          <span className="small muted">Deposits and expenses, like a bank account</span>
+        </button>
+        <button type="button" className="choice" aria-pressed={kind === "networth"} onClick={() => setKind("networth")}>
+          <b style={{ color: "var(--ink)" }}>Asset tracking</b>
+          <span className="small muted">What each account is worth, month by month</span>
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// ---------- New book ----------
 
 export function NewBookDialog({
-  books,
   connected,
   onClose,
   onCreated,
 }: {
-  books: Book[];
   connected: boolean;
   onClose: () => void;
   onCreated: (trackerId: string, pushError?: string) => void;
 }) {
   const [name, setName] = useState("");
-  const [dest, setDest] = useState("new"); // "new" or an existing book id
+  const [tracker, setTracker] = useState("");
+  const [trackerTouched, setTrackerTouched] = useState(false);
+  const [opening, setOpening] = useState("");
+  const [kind, setKind] = useState<TrackerKind>("tx");
   const [start, setStart] = useState(today());
   const [end, setEnd] = useState("");
   const [ongoing, setOngoing] = useState(true);
   const [google, setGoogle] = useState(connected);
   const [busy, setBusy] = useState<string | null>(null);
+  const [errs, setErrs] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
+  const trackerName = trackerTouched ? tracker : name; // follows the book name until edited
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!name.trim()) return setError("Give it a name");
-    if (dest === "new" && !ongoing && !end) return setError("Pick an end date or choose Ongoing");
+    const cents = parseSignedCents(opening);
+    const next: Record<string, string> = {};
+    if (!name.trim()) next.name = "Give the book a name";
+    if (!trackerName.trim()) next.tracker = "Give the first tracker a name";
+    if (!ongoing && !end) next.end = "Pick an end date or choose Ongoing";
+    if (cents === null && kind === "tx") next.opening = "Enter a number like 1500 or -250.50";
+    setErrs(next);
+    if (Object.keys(next).length) return;
     setBusy("Creating…");
     setError(null);
     try {
-      if (dest !== "new") return onCreated(await api.addTracker(dest, name, []));
-      const [bookId, trackerId] = await api.createBook({ name, startDate: start, endDate: ongoing ? null : end, trackerName: name, categories: [] });
+      const [bookId, trackerId] = await api.createBook({ name, startDate: start, endDate: ongoing ? null : end, trackerName, openingCents: kind === "tx" ? cents! : 0, kind, categories: [] });
+      notify(`Book created · ${name.trim()}`);
       if (!google) return onCreated(trackerId);
       setBusy("Creating the spreadsheet…");
       // The book exists either way; a failed push just leaves it on this device.
@@ -96,68 +136,126 @@ export function NewBookDialog({
 
   return (
     <Modal title="New book" onClose={onClose}>
-      <form onSubmit={submit} style={{ display: "contents" }}>
+      <form onSubmit={submit} style={{ display: "contents" }} noValidate>
         <h2>New book</h2>
         <label className="field">
-          <span>Name</span>
-          <input autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder="Checking" />
+          <Label text="Book name" req />
+          <input autoFocus className="req-input" aria-invalid={!!errs.name} value={name} onChange={(e) => setName(e.target.value)} placeholder="Vacations" />
+          <FieldError msg={errs.name} />
         </label>
-
-        <label className="field">
-          <span>Spreadsheet</span>
-          <select value={dest} onChange={(e) => setDest(e.target.value)}>
-            <option value="new">Its own new book</option>
-            {books.map((b) => (
-              <option key={b.id} value={b.id}>
-                Add as a tracker in {b.name}
-              </option>
-            ))}
-          </select>
-        </label>
-
-        {dest === "new" && (
-          <fieldset style={{ border: 0, padding: 0, margin: 0, display: "flex", flexDirection: "column", gap: 8 }}>
-            <legend className="field" style={{ paddingBottom: 6 }}>
-              <span>Timeframe</span>
-            </legend>
-            <div className="row">
-              <label className="field" style={{ flex: "1 1 160px" }}>
-                Start
-                <input type="date" required value={start} onChange={(e) => setStart(e.target.value)} />
-              </label>
-              <label className="field" style={{ flex: "1 1 160px" }}>
-                End
-                <input type="date" disabled={ongoing} value={end} min={start} onChange={(e) => setEnd(e.target.value)} />
-              </label>
+        <div className="row" style={{ alignItems: "flex-start" }}>
+          <label className="field" style={{ flex: "1 1 200px" }}>
+            <Label text="First tracker" req />
+            <input
+              className="req-input"
+              aria-invalid={!!errs.tracker}
+              value={trackerName}
+              onChange={(e) => {
+                setTracker(e.target.value);
+                setTrackerTouched(true);
+              }}
+              placeholder="Japan 2026"
+            />
+            {errs.tracker ? <FieldError msg={errs.tracker} /> : <span className="hint">Each tracker is its own tab. Add more later from the sidebar.</span>}
+          </label>
+          {kind === "tx" && (
+            <div style={{ flex: "1 1 180px" }}>
+              <OpeningField value={opening} setValue={setOpening} error={errs.opening} />
             </div>
-            <label className="check">
-              <input type="checkbox" checked={ongoing} onChange={(e) => setOngoing(e.target.checked)} /> Ongoing (no end date)
-            </label>
-          </fieldset>
-        )}
+          )}
+        </div>
+        <KindChoice kind={kind} setKind={setKind} />
 
-        {dest === "new" && (
-          <div className="field">
-            <span>Save to</span>
-            <div className="choices">
-              <button type="button" className="choice" aria-pressed={google} disabled={!connected} onClick={() => setGoogle(true)}>
-                <b>Google Sheets</b>
-                <span className="small muted">{connected ? "Synced to your Google Drive" : "Connect Google in Settings first"}</span>
-              </button>
-              <button type="button" className="choice" aria-pressed={!google} onClick={() => setGoogle(false)}>
-                <b>This device only</b>
-                <span className="small muted">Works offline, push later</span>
-              </button>
+        <fieldset style={{ border: 0, padding: 0, margin: 0, display: "flex", flexDirection: "column", gap: 8 }}>
+          <legend className="field" style={{ paddingBottom: 6 }}>
+            <Label text="Timeframe" req />
+          </legend>
+          <div className="row" style={{ alignItems: "flex-start" }}>
+            <div className="field" style={{ flex: "1 1 160px" }}>
+              Start
+              <DateField value={start} onChange={setStart} ariaLabel="Start date" />
+            </div>
+            <div className="field" style={{ flex: "1 1 160px" }}>
+              End
+              <DateField value={ongoing ? "" : end} min={start} disabled={ongoing} invalid={!!errs.end} placeholder={ongoing ? "Ongoing" : "Pick a date"} onChange={setEnd} ariaLabel="End date" />
+              <FieldError msg={errs.end} />
             </div>
           </div>
-        )}
+          <label className="check">
+            <input type="checkbox" checked={ongoing} onChange={(e) => setOngoing(e.target.checked)} /> Ongoing (no end date)
+          </label>
+        </fieldset>
+
+        <div className="field">
+          <span>Save to</span>
+          <div className="choices">
+            <button type="button" className="choice" aria-pressed={google} disabled={!connected} onClick={() => setGoogle(true)}>
+              <b>Google Sheets</b>
+              <span className="small muted">{connected ? "Synced to your Google Drive" : "Connect Google in Settings first"}</span>
+            </button>
+            <button type="button" className="choice" aria-pressed={!google} onClick={() => setGoogle(false)}>
+              <b>This device only</b>
+              <span className="small muted">Works offline, push later</span>
+            </button>
+          </div>
+        </div>
 
         <p className="muted small" style={{ margin: 0 }}>
           You'll add categories inside the book.
         </p>
 
         <FormError error={error} />
-        <Actions busy={!!busy} label={busy ?? (dest === "new" ? "Create book" : "Add tracker")} onClose={onClose} />
+        <Actions busy={!!busy} label={busy ?? "Create book"} onClose={onClose} />
+      </form>
+    </Modal>
+  );
+}
+
+// ---------- New tracker ----------
+
+export function NewTrackerDialog({ book, onClose, onCreated }: { book: Book; onClose: () => void; onCreated: (trackerId: string) => void }) {
+  const [name, setName] = useState("");
+  const [kind, setKind] = useState<TrackerKind>("tx");
+  const [opening, setOpening] = useState("");
+  const [errs, setErrs] = useState<Record<string, string>>({});
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    const cents = parseSignedCents(opening);
+    const next: Record<string, string> = {};
+    if (!name.trim()) next.name = "Give the tracker a name";
+    if (cents === null && kind === "tx") next.opening = "Enter a number like 1500 or -250.50";
+    setErrs(next);
+    if (Object.keys(next).length) return;
+    setBusy(true);
+    try {
+      const id = await api.addTracker(book.id, name, kind === "tx" ? cents! : 0, kind);
+      notify(`Tracker added · ${name.trim()}`);
+      onCreated(id);
+    } catch (err) {
+      setError(errText(err));
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal title="New tracker" onClose={onClose}>
+      <form onSubmit={submit} style={{ display: "contents" }} noValidate>
+        <div>
+          <h2>New tracker</h2>
+          <span className="muted small">In {book.name}. It gets its own tab{book.isGoogle ? " in the spreadsheet" : ""}.</span>
+        </div>
+        <label className="field">
+          <Label text="Name" req />
+          <input autoFocus className="req-input" aria-invalid={!!errs.name} value={name} onChange={(e) => setName(e.target.value)} placeholder={kind === "tx" ? "Italy" : "My assets"} />
+          <FieldError msg={errs.name} />
+        </label>
+        <KindChoice kind={kind} setKind={setKind} />
+        {kind === "tx" && <OpeningField value={opening} setValue={setOpening} error={errs.opening} />}
+        <FormError error={error} />
+        <Actions busy={busy} label="Add tracker" onClose={onClose} />
       </form>
     </Modal>
   );
@@ -224,6 +322,7 @@ export function NewCategoryDialog({ tracker, onClose, onCreated }: { tracker: Tr
     setError(null);
     try {
       await api.addCategory(tracker.id, { name, kind, subs: kind === "subs" ? subs.map((s) => s.name) : [] });
+      notify(`Category added · ${name.trim()}`);
       onCreated();
     } catch (err) {
       setError(errText(err));
@@ -241,7 +340,7 @@ export function NewCategoryDialog({ tracker, onClose, onCreated }: { tracker: Tr
           </span>
         </div>
         <label className="field">
-          <span>Name</span>
+          <Label text="Name" req />
           <input autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder="Utilities" />
         </label>
         <KindPicker kind={kind} setKind={setKind} />
@@ -298,12 +397,18 @@ export function EditCategoryDialog({ tracker, cat, onClose, onSaved }: { tracker
   const submit = (e: FormEvent) => {
     e.preventDefault();
     if (lost > 0 && confirm !== "save") return setConfirm("save");
-    run(() => api.saveCategory(cat.id, name, kind, finalSubs));
+    run(async () => {
+      await api.saveCategory(cat.id, name, kind, finalSubs);
+      notify("Category saved");
+    });
   };
 
   const del = () => {
     if (total > 0 && confirm !== "delete") return setConfirm("delete");
-    run(() => api.deleteCategory(cat.id));
+    run(async () => {
+      await api.deleteCategory(cat.id);
+      notify(`${cat.name} deleted`);
+    });
   };
 
   return (
@@ -316,7 +421,7 @@ export function EditCategoryDialog({ tracker, cat, onClose, onSaved }: { tracker
           </span>
         </div>
         <label className="field">
-          <span>Name</span>
+          <Label text="Name" req />
           <input autoFocus value={name} onChange={(e) => (setName(e.target.value), setConfirm(null))} />
         </label>
         <KindPicker kind={kind} setKind={setKind} />
@@ -353,7 +458,83 @@ export function EditCategoryDialog({ tracker, cat, onClose, onSaved }: { tracker
 
 // ---------- Book (settings) ----------
 
-export function BookDialog({ b, connected, onClose, onChanged }: { b: Book; connected: boolean; onClose: () => void; onChanged: () => void }) {
+function TrackerEditRow({ t, canRemove, onChanged }: { t: TrackerSummary; canRemove: boolean; onChanged: () => void }) {
+  const [name, setName] = useState(t.name);
+  const [opening, setOpening] = useState(centsToInput(t.openingCents));
+  const [confirm, setConfirm] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const cents = parseSignedCents(opening);
+  const changed = name.trim() !== t.name || cents !== t.openingCents;
+
+  const run = async (fn: () => Promise<void>) => {
+    setError(null);
+    try {
+      await fn();
+      onChanged();
+    } catch (err) {
+      setError(errText(err));
+    }
+  };
+  const save = () =>
+    run(async () => {
+      if (cents === null) throw "Enter a starting balance like 1500 or -250.50";
+      await api.updateTracker(t.id, name, cents);
+      notify(`Tracker saved · ${name.trim()}`);
+    });
+
+  return (
+    <div className="tracker-edit">
+      <div className="row" style={{ alignItems: "flex-end" }}>
+        <label className="field" style={{ flex: "2 1 160px" }}>
+          <Label text="Name" req />
+          <input className="req-input" value={name} onChange={(e) => setName(e.target.value)} />
+        </label>
+        {t.kind === "tx" ? (
+          <label className="field" style={{ flex: "1 1 120px" }}>
+            <Label text="Starting balance" opt />
+            <input inputMode="decimal" value={opening} aria-invalid={cents === null} onChange={(e) => setOpening(e.target.value)} placeholder="0.00" />
+          </label>
+        ) : (
+          <span className="badge itemized" style={{ alignSelf: "center" }}>
+            Asset tracking
+          </span>
+        )}
+        <button className="btn primary" disabled={!changed} onClick={save}>
+          Save
+        </button>
+        {canRemove && !confirm && (
+          <button className="btn danger" onClick={() => setConfirm(true)}>
+            Remove
+          </button>
+        )}
+      </div>
+      {confirm && (
+        <div className="row confirm-line">
+          <span className="small" style={{ color: "var(--danger)" }}>
+            Remove {t.name} and {t.kind === "tx" ? `its ${plural(t.count, "entry", "entries")}` : "all its account values"}? This can't be undone.
+          </span>
+          <button
+            className="btn danger"
+            onClick={() =>
+              run(async () => {
+                await api.deleteTracker(t.id);
+                notify(`${t.name} removed`);
+              })
+            }
+          >
+            Remove for good
+          </button>
+          <button className="btn" onClick={() => setConfirm(false)}>
+            Keep it
+          </button>
+        </div>
+      )}
+      <FormError error={error} />
+    </div>
+  );
+}
+
+export function BookDialog({ b, connected, onClose, onChanged, onRefresh }: { b: Book; connected: boolean; onClose: () => void; onChanged: () => void; onRefresh: () => void }) {
   const [name, setName] = useState(b.name);
   const [start, setStart] = useState(b.startDate);
   const [end, setEnd] = useState(b.endDate ?? "");
@@ -382,30 +563,47 @@ export function BookDialog({ b, connected, onClose, onChanged }: { b: Book; conn
 
       <form
         className="dialog-section"
+        noValidate
         onSubmit={(e) => {
           e.preventDefault();
-          run(() => api.updateBook(b.id, name, start, end || null));
+          run(async () => {
+            await api.updateBook(b.id, name, start, end || null);
+            notify("Book saved");
+          });
         }}
       >
         <b>Name and timeframe</b>
         <label className="field">
-          <span>Name</span>
-          <input value={name} onChange={(e) => setName(e.target.value)} />
+          <Label text="Name" req />
+          <input className="req-input" value={name} onChange={(e) => setName(e.target.value)} />
         </label>
-        <div className="row">
-          <label className="field" style={{ flex: "1 1 160px" }}>
+        <div className="row" style={{ alignItems: "flex-start" }}>
+          <div className="field" style={{ flex: "1 1 160px" }}>
             Start
-            <input type="date" required value={start} onChange={(e) => setStart(e.target.value)} />
-          </label>
-          <label className="field" style={{ flex: "1 1 160px" }}>
-            End (blank means ongoing)
-            <input type="date" value={end} min={start} onChange={(e) => setEnd(e.target.value)} />
-          </label>
+            <DateField value={start} onChange={setStart} ariaLabel="Start date" />
+          </div>
+          <div className="field" style={{ flex: "1 1 160px" }}>
+            End
+            <DateField value={end} min={start} onChange={setEnd} placeholder="Ongoing" ariaLabel="End date" />
+            {end && (
+              <button type="button" className="link small" style={{ alignSelf: "flex-start" }} onClick={() => setEnd("")}>
+                Make it ongoing
+              </button>
+            )}
+          </div>
         </div>
         <button type="submit" className="btn primary" style={{ alignSelf: "flex-start" }} disabled={busy}>
           Save changes
         </button>
       </form>
+
+      <div className="dialog-section">
+        <b>Trackers</b>
+        <span className="muted small">Each tracker is its own tab{b.isGoogle ? " in the spreadsheet; renaming one renames its tab" : ""}.</span>
+        {b.trackers.map((t) => (
+          <TrackerEditRow key={`${t.id}-${t.name}-${t.openingCents}`} t={t} canRemove={b.trackers.length > 1} onChanged={onRefresh} />
+        ))}
+      </div>
 
       {b.spreadsheetId ? (
         <div className="dialog-section">
@@ -421,7 +619,17 @@ export function BookDialog({ b, connected, onClose, onChanged }: { b: Book; conn
           <span className="muted small">
             {connected ? "Creates a spreadsheet in your Google Drive and keeps it in sync from now on." : "Connect Google in Settings to back up and sync this book."}
           </span>
-          <button className="btn outline-blue" style={{ alignSelf: "flex-start" }} disabled={!connected || busy} onClick={() => run(() => api.pushBook(b.id))}>
+          <button
+            className="btn outline-blue"
+            style={{ alignSelf: "flex-start" }}
+            disabled={!connected || busy}
+            onClick={() =>
+              run(async () => {
+                await api.pushBook(b.id);
+                notify("Spreadsheet created");
+              })
+            }
+          >
             {busy ? "Working…" : "Push to Google Sheets"}
           </button>
         </div>
@@ -437,8 +645,19 @@ export function BookDialog({ b, connected, onClose, onChanged }: { b: Book; conn
               : `Deletes ${b.name} and its entries from this device.`}
         </span>
         <span className="row">
-          <button className="btn danger" disabled={busy} onClick={() => (confirm ? run(() => api.deleteBook(b.id)) : setConfirm(true))}>
-            {confirm ? "Delete for good" : "Remove from this device"}
+          <button
+            className="btn danger"
+            disabled={busy}
+            onClick={() =>
+              confirm
+                ? run(async () => {
+                    await api.deleteBook(b.id);
+                    notify(`${b.name} removed`);
+                  })
+                : setConfirm(true)
+            }
+          >
+            {confirm ? "Remove for good" : "Remove from this device"}
           </button>
           {confirm && (
             <button className="btn" onClick={() => setConfirm(false)}>
@@ -461,93 +680,47 @@ export function BookDialog({ b, connected, onClose, onChanged }: { b: Book; conn
 // ---------- Entry (deposit / expense) ----------
 
 /** Categories an entry can be filed under: subcategories replace a parent that has them. */
-export function entryTargets(cats: Category[]) {
+export function entryTargets(cats: Category[]): Target[] {
   return cats.flatMap((c) =>
     c.kind === "subs" ? c.subs.map((s) => ({ id: s.id, label: `${c.name} · ${s.name}`, itemized: false })) : [{ id: c.id, label: c.name, itemized: c.kind === "itemized" }],
   );
 }
 
+export const entryNotice = (kind: TxKind, cents: number) => `${kind === "deposit" ? "Deposit" : "Expense"} added · ${fmt.money(cents)}`;
+
 export function EntryDialog({
   tracker,
   initialKind,
+  categoryId,
   onClose,
   onSaved,
 }: {
   tracker: TrackerView;
-  initialKind: "deposit" | "expense";
+  initialKind: TxKind;
+  categoryId?: string;
   onClose: () => void;
   onSaved: () => void;
 }) {
   const targets = entryTargets(tracker.categories);
-  const [kind, setKind] = useState(initialKind);
-  const [amount, setAmount] = useState("");
-  const [categoryId, setCategoryId] = useState(targets[0]?.id ?? "");
-  const [date, setDate] = useState(defaultDate(tracker.startDate, tracker.endDate));
-  const [description, setDescription] = useState("");
-  const [note, setNote] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const submit = async (e: FormEvent) => {
-    e.preventDefault();
-    const cents = parseCents(amount);
-    if (cents === null) return setError("Enter an amount like 12.50");
-    if (!categoryId) return setError("Add a category first");
-    setBusy(true);
-    setError(null);
-    try {
-      await api.addTransaction({ trackerId: tracker.id, categoryId, date, kind, amountCents: cents, description, note });
-      onSaved();
-    } catch (err) {
-      setError(errText(err));
-      setBusy(false);
-    }
-  };
-
   return (
     <Modal title="New entry" onClose={onClose}>
-      <form onSubmit={submit} style={{ display: "contents" }}>
-        <h2>New entry · {tracker.name}</h2>
-        <div className="seg" role="group" aria-label="Type">
-          <button type="button" style={{ flex: 1 }} aria-pressed={kind === "expense"} onClick={() => setKind("expense")}>
-            Expense
-          </button>
-          <button type="button" style={{ flex: 1 }} aria-pressed={kind === "deposit"} onClick={() => setKind("deposit")}>
-            Deposit
-          </button>
-        </div>
-        <label className="field">
-          <span>Amount</span>
-          <input autoFocus inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="0.00" style={{ fontSize: 20, fontWeight: 600, minHeight: 48 }} />
-        </label>
-        <div className="row" style={{ alignItems: "flex-start" }}>
-          <label className="field" style={{ flex: "1 1 200px" }}>
-            <span>Category</span>
-            <select value={categoryId} onChange={(e) => setCategoryId(e.target.value)}>
-              {targets.length === 0 && <option value="">No categories yet</option>}
-              {targets.map((t) => (
-                <option key={t.id} value={t.id}>
-                  {t.label}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="field" style={{ flex: "1 1 160px" }}>
-            <span>Date</span>
-            <input type="date" required value={date} min={tracker.startDate} max={tracker.endDate ?? undefined} onChange={(e) => setDate(e.target.value)} />
-          </label>
-        </div>
-        <label className="field">
-          <span>{targets.find((t) => t.id === categoryId)?.itemized ? "Item" : "Description"} (optional)</span>
-          <input value={description} onChange={(e) => setDescription(e.target.value)} placeholder="What was it?" />
-        </label>
-        <label className="field">
-          <span>Note (optional)</span>
-          <input value={note} onChange={(e) => setNote(e.target.value)} placeholder="Add a note" />
-        </label>
-        <FormError error={error} />
-        <Actions busy={busy} label="Save entry" onClose={onClose} />
-      </form>
+      <h2>New entry · {tracker.name}</h2>
+      <EntryForm
+        layout="stack"
+        trackerId={tracker.id}
+        targets={targets}
+        min={tracker.startDate}
+        max={tracker.endDate ?? undefined}
+        initial={{ kind: initialKind, date: defaultDate(tracker.startDate, tracker.endDate), categoryId: categoryId ?? targets[0]?.id ?? "", amount: "", description: "" }}
+        submitLabel="Save entry"
+        autoFocus
+        onCancel={onClose}
+        onSubmit={async (entry) => {
+          await api.addTransaction(entry);
+          notify(entryNotice(entry.kind, entry.amountCents));
+          onSaved();
+        }}
+      />
     </Modal>
   );
 }

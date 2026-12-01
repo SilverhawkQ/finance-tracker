@@ -26,7 +26,7 @@ Log deposits and expenses, or track what your accounts are worth month by month.
 
 ## Install
 
-Download the latest installer from **[Releases](../../releases/latest)**.
+Download the installer from **[Releases](../../releases)** (the newest version is at the top).
 
 ### Windows
 

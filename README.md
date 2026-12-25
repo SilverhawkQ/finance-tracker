@@ -40,7 +40,7 @@ Download the installer from **[Releases](../../releases)** (the newest version i
 2. Open it and drag **Finance Tracker** into **Applications**.
 3. The app isn't notarized by Apple yet, so the first launch is blocked:
    - Open the app once, then go to **System Settings → Privacy & Security**, click **Open Anyway** and confirm.
-   - If macOS says the app **"is damaged and can't be opened"**, run this once in Terminal and open it again:
+   - Version 0.2.0 and earlier may say the app **"is damaged and can't be opened"**. Install a newer version, or run this once in Terminal and open it again:
      ```bash
      xattr -cr "/Applications/Finance Tracker.app"
      ```

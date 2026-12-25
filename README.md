@@ -48,7 +48,7 @@ Download the installer from **[Releases](../../releases)** (the newest version i
 ### Connect Google
 
 1. Click **Connect** in the sidebar. Your browser opens to sign in.
-2. Google may show **"Google hasn't verified this app"** while the app is in testing. Choose **Continue**.
+2. Choose your account. Google may show the app as `silverhawkq.github.io`, its website, instead of "Finance Tracker".
 3. Allow access to *the Google Drive files this app uses*. The app can't see any of your other files.
 4. Choose which books to sync: ones already in your Google Drive, and ones saved only on this device. You can do this later from **Settings → Find my books**.
 
@@ -60,6 +60,7 @@ Your sign-in is stored in your computer's keychain (Windows Credential Manager o
 
 - No backend server: the app talks directly to Google from your computer.
 - Your data is kept in a local database on your computer, and in your own Google Drive for books you connect.
+- Read the full [privacy policy](https://silverhawkq.github.io/finance-tracker/privacy.html).
 - The app requests only the `drive.file` permission, so it can see only files it created, plus your email address to show which account is connected.
 
 ## Build from source

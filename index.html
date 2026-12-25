@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Finance Tracker</title>
+    <meta name="description" content="A personal finance app for Windows and macOS that keeps your money in your own Google Sheets." />
+    <link rel="icon" href="logo.svg" />
+    <style>
+    :root { color-scheme: light dark; --bg: #f4f5f7; --card: #fff; --ink: #14171f; --muted: #5b6270; --line: #e3e5ea; --blue: #2348c4; }
+    @media (prefers-color-scheme: dark) { :root { --bg: #111318; --card: #1b1e25; --ink: #e9ebf0; --muted: #a0a6b2; --line: #30343d; --blue: #8ea8fa; } }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.6 Inter, "Segoe UI", system-ui, sans-serif; }
+    main { max-width: 720px; margin: 0 auto; padding: 56px 20px; }
+    .brand { display: flex; align-items: center; gap: 14px; margin-bottom: 20px; }
+    .brand img { width: 72px; height: 72px; }
+    h1 { font-size: 32px; line-height: 1.2; margin: 0; }
+    h2 { font-size: 18px; margin: 28px 0 6px; }
+    p, ul { margin: 8px 0; }
+    ul { padding-left: 22px; }
+    a { color: var(--blue); }
+    .muted { color: var(--muted); }
+    .card { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 8px 24px 24px; margin-top: 28px; }
+    .btn { display: inline-block; margin: 16px 0 0; padding: 11px 18px; border-radius: 10px; background: var(--ink); color: var(--card); font-weight: 600; text-decoration: none; }
+    footer { margin-top: 28px; font-size: 14px; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <div class="brand"><img src="logo.svg" alt="" /><h1>Finance Tracker</h1></div>
+      <p>A personal finance app for Windows and macOS that keeps your records in your own Google Sheets.</p>
+      <a class="btn" href="https://github.com/SilverhawkQ/finance-tracker/releases">Download</a>
+      <div class="card">
+        <h2>What it does</h2>
+        <ul>
+          <li>Logs deposits and expenses, with categories and running balances.</li>
+          <li>Tracks what your accounts are worth month by month.</li>
+          <li>Works offline, with your data saved on your computer.</li>
+        </ul>
+        <h2>Why it connects to Google</h2>
+        <p>Connecting Google is optional. If you do, the app creates a spreadsheet in your Google Drive for each book you choose to sync, and keeps it up to date in both directions. It can only open files it created or that you opened with it, not the rest of your Drive. It also reads your email address, to show which account is connected.</p>
+        <h2>Privacy</h2>
+        <p>There is no Finance Tracker server. Your data stays on your computer and in your own Google Drive. Read the <a href="privacy.html">privacy policy</a>.</p>
+      </div>
+      <footer class="muted"><a href="privacy.html">Privacy policy</a> · <a href="https://github.com/SilverhawkQ/finance-tracker">Source code</a> · <a href="https://github.com/SilverhawkQ/finance-tracker/issues">Help and feedback</a></footer>
+    </main>
+  </body>
+</html>

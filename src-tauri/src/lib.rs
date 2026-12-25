@@ -41,6 +41,11 @@ async fn google_connect(app: AppHandle) -> Res<String> {
 }
 
 #[tauri::command]
+fn google_cancel(app: AppHandle) {
+    auth::cancel_sign_in(&app);
+}
+
+#[tauri::command]
 async fn google_disconnect(app: AppHandle) -> Res<()> {
     auth::sign_out(&app).await
 }
@@ -203,8 +208,13 @@ fn set_setting(db: State<Db>, key: String, value: String) -> Res<()> {
     with(&db, |c| db::set_setting(c, &key, &value))
 }
 
+// Names the data folder and keychain entry; dev builds get their own.
+pub(crate) const APP_ID: &str = if cfg!(debug_assertions) { "com.fintrack.app.dev" } else { "com.fintrack.app" };
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let mut context = tauri::generate_context!();
+    context.config_mut().identifier = APP_ID.into();
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
@@ -213,6 +223,7 @@ pub fn run() {
             let conn = db::open(&dir.join("fintrack.db"))?;
             app.manage(Db(Mutex::new(conn)));
             app.manage(auth::Token::default());
+            app.manage(auth::SignIn::default());
             app.manage(sync::SyncLock::default());
             Ok(())
         })
@@ -244,12 +255,13 @@ pub fn run() {
             set_setting,
             google_status,
             google_connect,
+            google_cancel,
             google_disconnect,
             push_book,
             sync_books,
             discover_books,
             import_book
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running tauri application");
 }

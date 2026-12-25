@@ -9,18 +9,30 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpListener;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
 use tauri_plugin_opener::OpenerExt;
 
+const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
 const SCOPE: &str = "https://www.googleapis.com/auth/drive.file openid email";
+// The UI shows a Reconnect button for this message (needsReconnect in api.ts).
+const EXPIRED: &str = "Your Google sign-in expired. Reconnect to keep syncing.";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const EMAIL_KEY: &str = "google.email"; // stored in the settings table, never synced
 
 /// In-memory access token and its expiry.
 #[derive(Default)]
 pub struct Token(Mutex<Option<(String, Instant)>>);
+
+/// Number of the current sign-in attempt; a new attempt or a cancel ends the one that is waiting.
+#[derive(Default)]
+pub struct SignIn(AtomicU64);
+
+pub fn cancel_sign_in(app: &AppHandle) -> u64 {
+    app.state::<SignIn>().0.fetch_add(1, Ordering::SeqCst) + 1
+}
 
 pub fn client() -> Option<(&'static str, &'static str)> {
     Some((option_env!("GOOGLE_CLIENT_ID")?, option_env!("GOOGLE_CLIENT_SECRET").unwrap_or("")))
@@ -30,7 +42,7 @@ fn need_client() -> Res<(&'static str, &'static str)> {
 }
 
 fn keychain() -> Res<keyring::Entry> {
-    keyring::Entry::new("com.fintrack.app", "google-refresh-token").map_err(|e| e.to_string())
+    keyring::Entry::new(crate::APP_ID, "google-refresh-token").map_err(|e| e.to_string())
 }
 
 pub fn email(app: &AppHandle) -> Option<String> {
@@ -61,6 +73,8 @@ struct TokenResp {
     expires_in: u64,
     refresh_token: Option<String>,
     id_token: Option<String>,
+    #[serde(default)]
+    scope: String,
 }
 
 fn cache(app: &AppHandle, t: &TokenResp) {
@@ -78,7 +92,7 @@ async fn token_request(form: &[(&str, &str)]) -> Res<TokenResp> {
     let body: serde_json::Value = resp.json().await.unwrap_or_default();
     if !status.is_success() {
         if body["error"] == "invalid_grant" {
-            return Err("Your Google access expired or was removed. Reconnect Google in Settings.".into());
+            return Err(EXPIRED.into());
         }
         return Err(format!("Google sign-in failed: {}", body["error_description"].as_str().or(body["error"].as_str()).unwrap_or("unknown error")));
     }
@@ -96,6 +110,8 @@ pub fn net_err(e: reqwest::Error) -> String {
 /// Opens the browser for consent and waits (up to 5 minutes) for Google to redirect back.
 pub async fn sign_in(app: &AppHandle) -> Res<String> {
     let (id, secret) = need_client()?;
+    let attempt = cancel_sign_in(app);
+    let hint = email(app).filter(|e| e.contains('@')).unwrap_or_default(); // reconnecting skips the account picker
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     let redirect = format!("http://127.0.0.1:{}", listener.local_addr().map_err(|e| e.to_string())?.port());
     let verifier = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
@@ -113,12 +129,18 @@ pub async fn sign_in(app: &AppHandle) -> Res<String> {
             ("state", state.as_str()),
             ("access_type", "offline"),
             ("prompt", "consent"),
+            ("login_hint", hint.as_str()),
         ],
     )
     .map_err(|e| e.to_string())?;
     app.opener().open_url(url.as_str(), None::<&str>).map_err(|e| e.to_string())?;
 
-    let code = tauri::async_runtime::spawn_blocking(move || wait_for_code(listener, &state)).await.map_err(|e| e.to_string())??;
+    let handle = app.clone();
+    let cancelled = move || handle.state::<SignIn>().0.load(Ordering::SeqCst) != attempt;
+    let code = tauri::async_runtime::spawn_blocking(move || wait_for_code(listener, &state, cancelled)).await.map_err(|e| e.to_string())??;
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.set_focus(); // back to the app without hunting for its window
+    }
     let t = token_request(&[
         ("code", code.as_str()),
         ("client_id", id),
@@ -128,6 +150,9 @@ pub async fn sign_in(app: &AppHandle) -> Res<String> {
         ("code_verifier", verifier.as_str()),
     ])
     .await?;
+    if !t.scope.split(' ').any(|s| s == DRIVE_SCOPE) {
+        return Err("Finance Tracker needs access to the spreadsheets it creates. Connect again and tick the Google Drive box.".into());
+    }
     let refresh = t.refresh_token.as_deref().ok_or("Google didn't return a refresh token. Try connecting again.")?;
     keychain()?.set_password(refresh).map_err(|e| format!("Couldn't save the sign-in to your keychain: {e}"))?;
     let email = t.id_token.as_deref().and_then(email_from_id_token).unwrap_or_else(|| "Google account".into());
@@ -142,10 +167,13 @@ fn email_from_id_token(jwt: &str) -> Option<String> {
     v["email"].as_str().map(String::from)
 }
 
-fn wait_for_code(listener: TcpListener, state: &str) -> Res<String> {
+fn wait_for_code(listener: TcpListener, state: &str, cancelled: impl Fn() -> bool) -> Res<String> {
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let deadline = Instant::now() + Duration::from_secs(300);
     loop {
+        if cancelled() {
+            return Err("Google sign-in was cancelled.".into());
+        }
         let (mut s, _) = match listener.accept() {
             Ok(x) => x,
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -171,7 +199,7 @@ fn wait_for_code(listener: TcpListener, state: &str) -> Res<String> {
             continue; // e.g. the browser asking for /favicon.ico
         }
         let ok = code.is_some() && q("state").as_deref() == Some(state);
-        let msg = if ok { "Google is connected. You can close this tab and go back to Finance Tracker." } else { "Sign-in didn't finish. Go back to Finance Tracker and try again." };
+        let msg = if ok { "You're signed in. You can close this tab and go back to Finance Tracker." } else { "Sign-in didn't finish. Go back to Finance Tracker and try again." };
         let html = format!("<!doctype html><meta charset=utf-8><title>Finance Tracker</title><body style=\"font-family:system-ui;padding:48px\"><h2>{msg}</h2></body>");
         let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}", html.len()).as_bytes());
         if let Some(e) = error {
@@ -190,7 +218,7 @@ pub async fn access_token(app: &AppHandle) -> Res<String> {
         }
     }
     let (id, secret) = need_client()?;
-    let refresh = keychain()?.get_password().map_err(|_| "Connect your Google account in Settings first.".to_string())?;
+    let refresh = keychain()?.get_password().map_err(|_| EXPIRED.to_string())?;
     let t = token_request(&[("client_id", id), ("client_secret", secret), ("refresh_token", refresh.as_str()), ("grant_type", "refresh_token")]).await?;
     cache(app, &t);
     Ok(t.access_token)
@@ -198,11 +226,48 @@ pub async fn access_token(app: &AppHandle) -> Res<String> {
 
 pub async fn sign_out(app: &AppHandle) -> Res<()> {
     let entry = keychain()?;
-    if let Ok(refresh) = entry.get_password() {
+    // Revoking would sign out the installed app too, so dev builds skip it.
+    if !cfg!(debug_assertions) && let Ok(refresh) = entry.get_password() {
         // Best effort: also revoke on Google's side.
         let _ = http().post("https://oauth2.googleapis.com/revoke").form(&[("token", refresh.as_str())]).send().await;
     }
     let _ = entry.delete_credential();
     forget_access_token(app);
     set_email(app, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn visit(port: u16, path: &str) {
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.write_all(format!("GET {path} HTTP/1.1\r\n\r\n").as_bytes()).unwrap();
+        let _ = s.read(&mut [0u8; 1024]);
+    }
+    fn listen() -> (TcpListener, u16) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        (l, port)
+    }
+
+    #[test]
+    fn sign_in_can_be_cancelled() {
+        let (l, _) = listen();
+        assert_eq!(wait_for_code(l, "s", || true).unwrap_err(), "Google sign-in was cancelled.");
+    }
+
+    #[test]
+    fn redirect_returns_the_code_and_checks_state() {
+        let (l, port) = listen();
+        let t = std::thread::spawn(move || wait_for_code(l, "s", || false));
+        visit(port, "/favicon.ico");
+        visit(port, "/?code=abc&state=s");
+        assert_eq!(t.join().unwrap().unwrap(), "abc");
+
+        let (l, port) = listen();
+        let t = std::thread::spawn(move || wait_for_code(l, "s", || false));
+        visit(port, "/?code=abc&state=other");
+        assert!(t.join().unwrap().is_err());
+    }
 }

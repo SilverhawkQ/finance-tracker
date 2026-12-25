@@ -4,7 +4,7 @@ A personal finance app for **Windows** and **macOS** that keeps your money in **
 
 Log deposits and expenses, or track what your accounts are worth month by month. Everything syncs to spreadsheets in your Google Drive that stay easy to read and edit by hand. There is no server and no account with us; your data lives on your device and in your Drive.
 
-> **Status:** early test version (0.1). Expect rough edges, and keep your own backup of anything important.
+> **Status:** early test version (0.2). Expect rough edges, and keep your own backup of anything important.
 
 ## What it does
 
@@ -47,10 +47,12 @@ Download the installer from **[Releases](../../releases)** (the newest version i
 
 ### Connect Google
 
-1. In the app, go to **Settings → Connect Google**. Your browser opens to sign in.
-2. Google may show **"Google hasn't verified this app"** while the app is in testing. Choose **Continue**.
+1. Click **Connect** in the sidebar. Your browser opens to sign in.
+2. Choose your account. Google may show the app as `silverhawkq.github.io`, its website, instead of "Finance Tracker".
 3. Allow access to *the Google Drive files this app uses*. The app can't see any of your other files.
-4. On a second computer, use **Settings → Find my books** to add books you created elsewhere.
+4. Choose which books to sync: ones already in your Google Drive, and ones saved only on this device. You can do this later from **Settings → Find my books**.
+
+The app syncs when it opens, after each change, and when you come back to it. If your sign-in expires, click **Reconnect** in the sidebar.
 
 Your sign-in is stored in your computer's keychain (Windows Credential Manager or macOS Keychain). App settings such as theme, currency and date format stay on each device.
 
@@ -58,6 +60,7 @@ Your sign-in is stored in your computer's keychain (Windows Credential Manager o
 
 - No backend server: the app talks directly to Google from your computer.
 - Your data is kept in a local database on your computer, and in your own Google Drive for books you connect.
+- Read the full [privacy policy](https://silverhawkq.github.io/finance-tracker/privacy.html).
 - The app requests only the `drive.file` permission, so it can see only files it created, plus your email address to show which account is connected.
 
 ## Build from source
@@ -71,6 +74,8 @@ bun install
 bun run tauri dev     # run in development
 bun run tauri build   # build installers into src-tauri/target/release/bundle/
 ```
+
+Development builds keep their own database and Google sign-in (`com.fintrack.app.dev`), separate from the installed app, so testing doesn't touch your real books.
 
 For a Mac build that runs on both Apple Silicon and Intel:
 
@@ -90,13 +95,14 @@ Without a Google OAuth client the app builds and runs offline only. To turn on G
    - Add the scope `https://www.googleapis.com/auth/drive.file`.
 3. Go to **Clients → Create client → Desktop app**, then **Download JSON**.
 4. Save that file as `src-tauri/google-client.json`. It's git-ignored, so never commit it.
-5. Rebuild. The client is built into the app, so a build made before the file was added has no Google sign-in.
+5. While the project's publishing status is **Testing**, Google ends every sign-in after 7 days. To avoid that, choose **Audience → Publish app**.
+6. Rebuild. The client is built into the app, so a build made before the file was added has no Google sign-in.
 
 ### Releases
 
 [`.github/workflows/build.yml`](.github/workflows/build.yml) builds the Windows installer and both Mac disk images on GitHub Actions.
 
-- **Run it by hand** from the Actions tab, or **push a tag** such as `v0.1.1` to also create a draft release.
+- **Run it by hand** from the Actions tab, or **push a tag** such as `v0.2.0` to also create a draft release.
 - It reads the OAuth client from the repository secret `GOOGLE_CLIENT_JSON`.
 
 ## Project layout

@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3d66ea"/>
+      <stop offset="1" stop-color="#1b3799"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#bg)"/>
+  <!-- ledger: spine and page -->
+  <path d="M322 256h50v512h-50a46 46 0 0 1-46-46V302a46 46 0 0 1 46-46z" fill="#a9bdf8"/>
+  <path d="M396 256h306a46 46 0 0 1 46 46v420a46 46 0 0 1-46 46H396z" fill="#fff"/>
+  <!-- growing bars -->
+  <rect x="446" y="560" width="66" height="130" rx="16" fill="#2348c4"/>
+  <rect x="539" y="460" width="66" height="230" rx="16" fill="#2348c4"/>
+  <rect x="632" y="340" width="66" height="350" rx="16" fill="#2f9e5b"/>
+</svg>

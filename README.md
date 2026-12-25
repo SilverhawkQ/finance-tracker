@@ -4,7 +4,7 @@ A personal finance app for **Windows** and **macOS** that keeps your money in **
 
 Log deposits and expenses, or track what your accounts are worth month by month. Everything syncs to spreadsheets in your Google Drive that stay easy to read and edit by hand. There is no server and no account with us; your data lives on your device and in your Drive.
 
-> **Status:** early test version (0.1). Expect rough edges, and keep your own backup of anything important.
+> **Status:** early test version (0.2). Expect rough edges, and keep your own backup of anything important.
 
 ## What it does
 
@@ -101,7 +101,7 @@ Without a Google OAuth client the app builds and runs offline only. To turn on G
 
 [`.github/workflows/build.yml`](.github/workflows/build.yml) builds the Windows installer and both Mac disk images on GitHub Actions.
 
-- **Run it by hand** from the Actions tab, or **push a tag** such as `v0.1.1` to also create a draft release.
+- **Run it by hand** from the Actions tab, or **push a tag** such as `v0.2.0` to also create a draft release.
 - It reads the OAuth client from the repository secret `GOOGLE_CLIENT_JSON`.
 
 ## Project layout

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import "./styles.css";
+import { version } from "../package.json";
 import logo from "./logo.svg";
 import { api, DEFAULT_SETTINGS, errText, fmtDate, fmtMoney, monthLabel, monthRange, needsReconnect, openSheet, shiftMonth, SIGN_IN_CANCELLED, thisMonth } from "./api";
 import type { Book, Category, GoogleCtl, GoogleStatus, RemoteBook, Settings, TrackerView, Tx } from "./api";
@@ -1336,7 +1337,7 @@ function SettingsPage({
 
       <section className="card book-card row between" style={{ flexDirection: "row" }} aria-label="About">
         <span style={{ fontWeight: 500 }}>Finance Tracker</span>
-        <span className="muted">Version 0.1.0 (prototype)</span>
+        <span className="muted">Version {version}</span>
       </section>
     </div>
   );

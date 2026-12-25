@@ -52,11 +52,26 @@ h1, h2 { margin: 0; }
 .page { max-width: 1120px; margin: 0 auto; display: flex; flex-direction: column; gap: 24px; }
 
 .brand { display: flex; align-items: center; gap: 10px; background: none; border: 0; padding: 4px 8px; font-weight: 700; font-size: 16px; text-align: left; }
-.brand-mark { width: 32px; height: 32px; border-radius: 8px; background: var(--ink); color: var(--surface); display: grid; place-items: center; }
+/* the logo has the empty margin macOS icons need, so crop it here */
+.brand-mark { width: 32px; height: 32px; border-radius: 7px; overflow: hidden; }
+.brand-mark img { display: block; width: 40px; height: 40px; margin: -4px; }
 .label { font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; padding: 0 8px; }
 
 .book-nav { background: var(--surface-2); border: 1px solid var(--line); border-radius: 12px; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
-.book-nav-head { display: flex; gap: 10px; align-items: flex-start; }
+.book-nav-head { position: relative; display: flex; gap: 10px; align-items: flex-start; }
+.book-nav-list:empty { display: none; }
+.book-head { position: relative; }
+.book-toggle { min-width: 0; max-width: 100%; display: flex; align-items: center; gap: 4px; padding: 0; border: 0; background: none; font-size: 15px; font-weight: 700; text-align: left; }
+.book-head .book-toggle { font-size: 16px; }
+.book-toggle::after { content: ""; position: absolute; inset: 0; border-radius: 8px; }
+.book-toggle:focus-visible { outline: none; }
+.book-toggle:focus-visible::after { outline: 2px solid var(--blue); outline-offset: 2px; }
+.book-toggle-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chevron { flex: none; display: grid; color: var(--muted); transition: transform 0.15s; }
+.book-toggle[aria-expanded="true"] .chevron { transform: rotate(90deg); }
+/* in the sidebar the arrow sits in the icon box, leaving room for the name */
+.book-nav-head .chevron { position: absolute; left: 0; top: 0; width: 32px; height: 32px; place-items: center; color: var(--text-2); }
+.book-nav-head .add-pill { position: relative; z-index: 1; }
 .book-icon { width: 32px; height: 32px; flex: none; border-radius: 8px; background: var(--surface); border: 1px solid var(--line); display: grid; place-items: center; color: var(--text-2); }
 .book-nav-list { border-top: 1px solid var(--line); padding-top: 8px; display: flex; flex-direction: column; gap: 4px; }
 .nav-item { min-height: 44px; padding: 0 12px; border-radius: 10px; display: flex; gap: 10px; align-items: center; text-align: left;
@@ -220,7 +235,7 @@ input[aria-invalid="true"], select[aria-invalid="true"], .date-field.invalid { b
   box-shadow: 0 6px 20px rgba(10, 12, 16, 0.12); animation: notice 2.2s ease forwards; }
 .notice-check { width: 22px; height: 22px; border-radius: 50%; background: var(--dep); color: var(--surface); display: grid; place-items: center; }
 @keyframes notice { 0% { opacity: 0; transform: translateY(-6px); } 8%, 82% { opacity: 1; transform: none; } 100% { opacity: 0; } }
-@media (prefers-reduced-motion: reduce) { .notice { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .notice { animation: none; } .chevron { transition: none; } }
 
 /* ---------- entry form ---------- */
 .entry-form .form-row { align-items: flex-start; }

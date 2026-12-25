@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import "./styles.css";
-import { api, DEFAULT_SETTINGS, errText, fmtDate, fmtMoney, monthLabel, monthRange, openSheet, shiftMonth, thisMonth } from "./api";
-import type { Book, Category, GoogleStatus, RemoteBook, Settings, TrackerView, Tx } from "./api";
-import { BookDialog, defaultDate, EditCategoryDialog, EntryDialog, entryNotice, entryTargets, NewBookDialog, NewCategoryDialog, NewTrackerDialog } from "./Dialogs";
+import logo from "./logo.svg";
+import { api, DEFAULT_SETTINGS, errText, fmtDate, fmtMoney, monthLabel, monthRange, needsReconnect, openSheet, shiftMonth, SIGN_IN_CANCELLED, thisMonth } from "./api";
+import type { Book, Category, GoogleCtl, GoogleStatus, RemoteBook, Settings, TrackerView, Tx } from "./api";
+import { BookDialog, defaultDate, EditCategoryDialog, EntryDialog, entryNotice, entryTargets, NewBookDialog, NewCategoryDialog, NewTrackerDialog, SyncSetupDialog } from "./Dialogs";
 import { ItemGrid } from "./ItemGrid";
 import { NetWorthPage, Sparkline } from "./NetWorth";
 import { Crumbs, DateField, EntryForm, fmt, Icon, notify, PLUS, Toaster, trail, type Target, type TxKind } from "./ui";
@@ -17,7 +18,8 @@ type Dialog =
   | { k: "category"; tracker: TrackerView }
   | { k: "editCategory"; tracker: TrackerView; cat: Category }
   | { k: "entry"; tracker: TrackerView; kind: TxKind; categoryId?: string }
-  | { k: "bookSettings"; bookId: string };
+  | { k: "bookSettings"; bookId: string }
+  | { k: "syncSetup"; local: Book[]; remote: RemoteBook[] };
 export type Fmt = { money: (cents: number, sign?: boolean) => string; date: (iso: string) => string };
 
 const ALL: Period = { mode: "all" };
@@ -30,12 +32,11 @@ const net = (d: number, e: number) => d - e;
 const timeframe = (b: { startDate: string; endDate: string | null }, f: Fmt) => `${f.date(b.startDate)} – ${b.endDate ? f.date(b.endDate) : "ongoing"}`;
 
 // ---------- icons (inline, stroke) ----------
-const CHART = "M3 3v18h18M7 15l4-4 3 3 5-6";
-const BOOK = "M4 19.5A2.5 2.5 0 0 1 6.5 17H20V3H6.5A2.5 2.5 0 0 0 4 5.5zM4 19.5A2.5 2.5 0 0 0 6.5 22H20v-5";
 const WALLET = "M3 8a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM3 10h18M16 15h2";
 const GEAR = "M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM12 2v3M12 19v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M2 12h3M19 12h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1";
 const MOON = "M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z";
 const SUN = "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4";
+const CHEVRON = "M9 6l6 6-6 6";
 const HOME = "M3 10l9-7 9 7v10a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z";
 const TREND = "M3 17l6-6 4 4 8-8M15 7h6v6";
 
@@ -64,7 +65,34 @@ function TitleBar() {
   );
 }
 
+// Collapsed book ids for one part of the app, remembered on this device.
+function useCollapsed(key: string) {
+  const [ids, setIds] = useState<string[]>(() => {
+    try {
+      return JSON.parse(localStorage.getItem(key) ?? "[]");
+    } catch {
+      return [];
+    }
+  });
+  useEffect(() => localStorage.setItem(key, JSON.stringify(ids)), [key, ids]);
+  const toggle = (id: string) => setIds((x) => (x.includes(id) ? x.filter((i) => i !== id) : [...x, id]));
+  return [ids, toggle] as const;
+}
+
+// Book name that expands or collapses its book; the whole header is clickable.
+function BookToggle({ name, open, onToggle }: { name: string; open: boolean; onToggle: () => void }) {
+  return (
+    <button className="book-toggle" aria-expanded={open} onClick={onToggle}>
+      <span className="chevron">
+        <Icon d={CHEVRON} size={14} />
+      </span>
+      <span className="book-toggle-name">{name}</span>
+    </button>
+  );
+}
+
 export default function App() {
+  const [sideCollapsed, toggleSide] = useCollapsed("collapsed.sidebar");
   const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
   const [books, setBooks] = useState<Book[]>([]);
   const [view, setView] = useState<View>({ k: "home" });
@@ -83,12 +111,16 @@ export default function App() {
   emailRef.current = google.email;
   const timer = useRef<number | undefined>(undefined);
 
-  const runSync = useCallback(async (all: boolean) => {
+  const lastSync = useRef(0);
+
+  /** Background syncs are quiet: a failure shows in the sidebar without a pop-up. */
+  const runSync = useCallback(async (all: boolean, quiet = false) => {
     if (!emailRef.current) return;
+    lastSync.current = Date.now();
     setSync((s) => ({ ...s, busy: true }));
     const errors = await api.syncBooks(all).catch((e) => [errText(e)]);
     setSync({ busy: false, error: errors[0] ?? null });
-    if (errors.length) setError(`Sync failed. ${errors[0]}`);
+    if (errors.length && !quiet) setError(`Sync failed. ${errors[0]}`);
     setRev((r) => r + 1);
   }, []);
 
@@ -101,11 +133,58 @@ export default function App() {
   }, [runSync]);
 
   useEffect(() => {
-    api.googleStatus().then(setGoogle).catch(fail);
-  }, [fail]);
+    api
+      .googleStatus()
+      .then((g) => {
+        emailRef.current = g.email;
+        setGoogle(g);
+        runSync(true); // pull changes made in Sheets or on other devices
+      })
+      .catch(fail);
+  }, [fail, runSync]);
+
+  // Pick up changes made elsewhere when you come back to the app or back online.
   useEffect(() => {
-    if (google.email) runSync(true); // pull changes made in Sheets or on other devices
-  }, [google.email, runSync]);
+    const onFocus = () => Date.now() - lastSync.current > 60_000 && runSync(true, true);
+    const onOnline = () => runSync(true, true);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("online", onOnline);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("online", onOnline);
+    };
+  }, [runSync]);
+
+  const [connecting, setConnecting] = useState(false);
+  /** Signs in, syncs, then offers to set up every book that isn't synced on this device yet. */
+  const connect = async (offerSetup = true) => {
+    setConnecting(true);
+    setError(null);
+    try {
+      const email = await api.googleConnect();
+      emailRef.current = email;
+      setGoogle((g) => ({ ...g, email }));
+      notify("Google connected");
+    } catch (e) {
+      if (errText(e) !== SIGN_IN_CANCELLED) fail(e);
+      return false;
+    } finally {
+      setConnecting(false);
+    }
+    runSync(true);
+    if (offerSetup) {
+      try {
+        const [found, mine] = await Promise.all([api.discoverBooks(), api.listBooks("0000-01-01", "9999-12-31")]);
+        const remote = found.filter((r) => !r.added);
+        const local = mine.filter((b) => !b.spreadsheetId);
+        if (remote.length || local.length) setDialog((d) => d ?? { k: "syncSetup", local, remote });
+      } catch (e) {
+        fail(e);
+      }
+    }
+    return true;
+  };
+  const ctl: GoogleCtl = { ...google, connecting, connect, cancel: () => void api.googleCancel().catch(fail) };
 
   const push = async (bookId: string) => {
     setSync((s) => ({ ...s, busy: true }));
@@ -173,7 +252,7 @@ export default function App() {
         <nav className="side" aria-label="Books and trackers">
           <button className="brand" onClick={() => setView({ k: "home" })}>
             <span className="brand-mark">
-              <Icon d={CHART} size={18} />
+              <img src={logo} alt="" />
             </span>
             Finance Tracker
           </button>
@@ -190,12 +269,10 @@ export default function App() {
             {books.map((b) => (
               <div key={b.id} className="book-nav">
                 <div className="book-nav-head">
-                  <span className="book-icon">
-                    <Icon d={BOOK} />
-                  </span>
+                  <span className="book-icon" aria-hidden="true" />
                   <span style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0, flex: 1 }}>
                     <span className="row between" style={{ flexWrap: "nowrap", gap: 8 }}>
-                      <b style={{ fontSize: 15, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{b.name}</b>
+                      <BookToggle name={b.name} open={!sideCollapsed.includes(b.id)} onToggle={() => toggleSide(b.id)} />
                       <button className="add-pill" aria-label={`Add a tracker to ${b.name}`} onClick={() => setDialog({ k: "tracker", bookId: b.id })}>
                         <Icon d={PLUS} size={13} /> Tracker
                       </button>
@@ -206,13 +283,16 @@ export default function App() {
                     </span>
                   </span>
                 </div>
+                {/* a collapsed book still shows the tracker you're on */}
                 <div className="book-nav-list">
-                  {b.trackers.map((t) => (
-                    <button key={t.id} className={currentTracker === t.id ? "nav-item active" : "nav-item"} onClick={() => openTracker(t.id)}>
-                      <Icon d={t.kind === "networth" ? TREND : WALLET} />
-                      {t.name}
-                    </button>
-                  ))}
+                  {b.trackers
+                    .filter((t) => !sideCollapsed.includes(b.id) || t.id === currentTracker)
+                    .map((t) => (
+                      <button key={t.id} className={currentTracker === t.id ? "nav-item active" : "nav-item"} onClick={() => openTracker(t.id)}>
+                        <Icon d={t.kind === "networth" ? TREND : WALLET} />
+                        {t.name}
+                      </button>
+                    ))}
                 </div>
               </div>
             ))}
@@ -227,19 +307,29 @@ export default function App() {
                 <span style={{ fontWeight: 500, overflow: "hidden", textOverflow: "ellipsis" }}>{google.email}</span>
                 <span className="row small" style={{ gap: 6 }}>
                   <span className={sync.busy ? "dot busy" : sync.error ? "dot bad" : "dot ok"} aria-hidden="true" />
-                  <span className="muted">{sync.busy ? "Syncing…" : sync.error ? "Sync failed" : "Synced"}</span>
-                  {!sync.busy && (
-                    <button className="link small" onClick={() => runSync(true)}>
-                      Sync now
+                  <span className="muted">{sync.busy ? "Syncing…" : sync.error ? (needsReconnect(sync.error) ? "Sign-in expired" : "Sync failed") : "Synced"}</span>
+                  {connecting ? (
+                    <button className="link small" onClick={ctl.cancel}>
+                      Cancel sign-in
                     </button>
+                  ) : needsReconnect(sync.error) ? (
+                    <button className="link small" onClick={() => connect()}>
+                      Reconnect
+                    </button>
+                  ) : (
+                    !sync.busy && (
+                      <button className="link small" onClick={() => runSync(true)}>
+                        Sync now
+                      </button>
+                    )
                   )}
                 </span>
               </>
             ) : (
               <span className="row between">
-                <span style={{ fontWeight: 500 }}>Not connected</span>
-                <button className="link small" onClick={() => setView({ k: "settings" })}>
-                  Connect
+                <span style={{ fontWeight: 500 }}>{connecting ? "Finish in your browser…" : "Not connected"}</span>
+                <button className="link small" onClick={connecting ? ctl.cancel : () => connect()}>
+                  {connecting ? "Cancel" : "Connect"}
                 </button>
               </span>
             )}
@@ -262,7 +352,7 @@ export default function App() {
         <main className="main">
           <div className="page">
             {view.k === "home" && (
-              <Home books={books} f={f} open={openTracker} onNewBook={() => setDialog({ k: "book" })} connected={!!google.email} busy={sync.busy} onPush={push} />
+              <Home books={books} f={f} open={openTracker} onNewBook={() => setDialog({ k: "book" })} google={ctl} busy={sync.busy} onPush={push} />
             )}
             {view.k === "tracker" && trackerKind(view.id) === "networth" && (
               <NetWorthPage key={view.id} id={view.id} f={f} rev={rev} fail={fail} refresh={refresh} goHome={() => setView({ k: "home" })} />
@@ -307,7 +397,7 @@ export default function App() {
                 books={books}
                 f={f}
                 onOpenBook={(book) => setDialog({ k: "bookSettings", bookId: book.id })}
-                google={google}
+                google={ctl}
                 setGoogle={setGoogle}
                 onImported={(trackerId) => {
                   setRev((r) => r + 1);
@@ -319,7 +409,7 @@ export default function App() {
         </main>
 
         {dialog?.k === "bookSettings" && dialogBook && (
-          <BookDialog key={dialogBook.id} b={dialogBook} connected={!!google.email} onClose={closeDialog} onChanged={closeAndRefresh} onRefresh={refresh} />
+          <BookDialog key={dialogBook.id} b={dialogBook} google={ctl} onClose={closeDialog} onChanged={closeAndRefresh} onRefresh={refresh} />
         )}
         {dialog?.k === "tracker" && dialogBook && (
           <NewTrackerDialog
@@ -334,12 +424,22 @@ export default function App() {
         {dialog?.k === "editCategory" && <EditCategoryDialog tracker={dialog.tracker} cat={dialog.cat} onClose={closeDialog} onSaved={closeAndRefresh} />}
         {dialog?.k === "book" && (
           <NewBookDialog
-            connected={!!google.email}
+            google={ctl}
             onClose={closeDialog}
             onCreated={(id, pushError) => {
               closeAndRefresh();
               openTracker(id);
               if (pushError) setError(`The book was saved on this device, but the spreadsheet couldn't be created. ${pushError}`);
+            }}
+          />
+        )}
+        {dialog?.k === "syncSetup" && (
+          <SyncSetupDialog
+            local={dialog.local}
+            remote={dialog.remote}
+            onClose={() => {
+              closeDialog();
+              setRev((r) => r + 1); // some books may have been set up before closing
             }}
           />
         )}
@@ -367,7 +467,7 @@ function Home({
   f,
   open,
   onNewBook,
-  connected,
+  google,
   busy,
   onPush,
 }: {
@@ -375,10 +475,11 @@ function Home({
   f: Fmt;
   open: (id: string) => void;
   onNewBook: () => void;
-  connected: boolean;
+  google: GoogleCtl;
   busy: boolean;
   onPush: (bookId: string) => void;
 }) {
+  const [collapsed, toggle] = useCollapsed("collapsed.dashboard");
   return (
     <>
       <div className="row between" style={{ alignItems: "flex-end" }}>
@@ -405,62 +506,74 @@ function Home({
       )}
       {books.map((b) => (
         <section key={b.id} className="card book-card">
-          <div className="row">
-            <h2 style={{ fontSize: 16 }}>{b.name}</h2>
+          <div className="row book-head">
+            <h2 style={{ fontSize: 16, minWidth: 0 }}>
+              <BookToggle name={b.name} open={!collapsed.includes(b.id)} onToggle={() => toggle(b.id)} />
+            </h2>
             <span className={b.isGoogle ? "badge google" : "badge local"}>{b.isGoogle ? "Google Sheets" : "On this device"}</span>
             <span className="muted" style={{ fontSize: 13 }}>
               {timeframe(b, f)}
             </span>
           </div>
-          <div className="grid-cards">
-            {b.trackers.map((t) => (
-              <button key={t.id} className="tracker-card" onClick={() => open(t.id)}>
-                <span className="row between" style={{ width: "100%" }}>
-                  <b style={{ fontSize: 17 }}>{t.name}</b>
-                  <span className="muted" aria-hidden="true">
-                    ›
-                  </span>
-                </span>
-                {t.netWorth ? (
-                  <>
-                    <span className="stats">
-                      <Stat label="Net worth" value={f.money(t.netWorth.net)} hint={`${f.money(t.netWorth.change, true)} from last month`} />
-                      <span className="stat" style={{ justifyContent: "flex-end" }}>
-                        <Sparkline values={t.netWorth.series} />
+          {!collapsed.includes(b.id) && (
+            <>
+              <div className="grid-cards">
+                {b.trackers.map((t) => (
+                  <button key={t.id} className="tracker-card" onClick={() => open(t.id)}>
+                    <span className="row between" style={{ width: "100%" }}>
+                      <b style={{ fontSize: 17 }}>{t.name}</b>
+                      <span className="muted" aria-hidden="true">
+                        ›
                       </span>
-                      <Stat label="Assets" cls="dep" value={f.money(t.netWorth.assets)} />
-                      <Stat label="Liabilities" cls="exp" value={f.money(t.netWorth.liabilities)} />
                     </span>
-                  </>
-                ) : (
-                  <span className="stats">
-                    <Stat label="Deposits" cls="dep" value={f.money(t.depositsCents, true)} />
-                    <Stat label="Expenses" cls="exp" value={f.money(t.expensesCents)} />
-                    <Stat label="Net" value={f.money(net(t.depositsCents, t.expensesCents), true)} />
-                    <Stat label="Balance" value={f.money(t.balanceCents)} hint={t.openingCents ? `Started at ${f.money(t.openingCents)}` : undefined} />
+                    {t.netWorth ? (
+                      <>
+                        <span className="stats">
+                          <Stat label="Net worth" value={f.money(t.netWorth.net)} hint={`${f.money(t.netWorth.change, true)} from last month`} />
+                          <span className="stat" style={{ justifyContent: "flex-end" }}>
+                            <Sparkline values={t.netWorth.series} />
+                          </span>
+                          <Stat label="Assets" cls="dep" value={f.money(t.netWorth.assets)} />
+                          <Stat label="Liabilities" cls="exp" value={f.money(t.netWorth.liabilities)} />
+                        </span>
+                      </>
+                    ) : (
+                      <span className="stats">
+                        <Stat label="Deposits" cls="dep" value={f.money(t.depositsCents, true)} />
+                        <Stat label="Expenses" cls="exp" value={f.money(t.expensesCents)} />
+                        <Stat label="Net" value={f.money(net(t.depositsCents, t.expensesCents), true)} />
+                        <Stat label="Balance" value={f.money(t.balanceCents)} hint={t.openingCents ? `Started at ${f.money(t.openingCents)}` : undefined} />
+                      </span>
+                    )}
+                  </button>
+                ))}
+              </div>
+              {b.spreadsheetId ? (
+                <div className="row between local-note">
+                  <span className="muted" style={{ fontSize: 13 }}>
+                    {b.dirty ? "Changes waiting to sync." : b.syncedAt ? `Synced ${new Date(b.syncedAt).toLocaleString()}.` : "Not synced yet."}
                   </span>
-                )}
-              </button>
-            ))}
-          </div>
-          {b.spreadsheetId ? (
-            <div className="row between local-note">
-              <span className="muted" style={{ fontSize: 13 }}>
-                {b.dirty ? "Changes waiting to sync." : b.syncedAt ? `Synced ${new Date(b.syncedAt).toLocaleString()}.` : "Not synced yet."}
-              </span>
-              <button className="btn outline-blue" onClick={() => openSheet(b.spreadsheetId!)}>
-                Open in Google Sheets
-              </button>
-            </div>
-          ) : (
-            <div className="row between local-note">
-              <span className="muted" style={{ fontSize: 13 }}>
-                {connected ? "Saved only on this device. Push it to Google Sheets to back it up and sync it." : "Saved only on this device. Connect Google in Settings to back it up."}
-              </span>
-              <button className="btn outline-blue" disabled={!connected || busy} onClick={() => onPush(b.id)}>
-                {busy ? "Syncing…" : "Push to Google Sheets"}
-              </button>
-            </div>
+                  <button className="btn outline-blue" onClick={() => openSheet(b.spreadsheetId!)}>
+                    Open in Google Sheets
+                  </button>
+                </div>
+              ) : (
+                <div className="row between local-note">
+                  <span className="muted" style={{ fontSize: 13 }}>
+                    {google.connecting ? "Finish signing in in your browser…" : "Saved only on this device. Back it up to Google Sheets to keep it in sync."}
+                  </span>
+                  {google.email ? (
+                    <button className="btn outline-blue" disabled={busy} onClick={() => onPush(b.id)}>
+                      {busy ? "Syncing…" : "Back up to Google Sheets"}
+                    </button>
+                  ) : (
+                    <button className="btn outline-blue" onClick={google.connecting ? google.cancel : () => google.connect()}>
+                      {google.connecting ? "Cancel" : "Connect Google"}
+                    </button>
+                  )}
+                </div>
+              )}
+            </>
           )}
         </section>
       ))}
@@ -1014,7 +1127,7 @@ function ItemsPage(
 
 // ---------- Settings ----------
 
-function GoogleSection({ google, setGoogle, f, onImported }: { google: GoogleStatus; setGoogle: (g: GoogleStatus) => void; f: Fmt; onImported: (trackerId: string) => void }) {
+function GoogleSection({ google, setGoogle, f, onImported }: { google: GoogleCtl; setGoogle: (g: GoogleStatus) => void; f: Fmt; onImported: (trackerId: string) => void }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [remote, setRemote] = useState<RemoteBook[] | null>(null);
@@ -1030,11 +1143,10 @@ function GoogleSection({ google, setGoogle, f, onImported }: { google: GoogleSta
     }
     setBusy(null);
   };
-  const connect = () => act("Finish signing in in your browser…", async () => setGoogle({ ...google, email: await api.googleConnect() }));
   const disconnect = () =>
     act("Disconnecting…", async () => {
       await api.googleDisconnect();
-      setGoogle({ ...google, email: null });
+      setGoogle({ configured: google.configured, email: null });
       setRemote(null);
       setConfirmOut(false);
     });
@@ -1056,9 +1168,9 @@ function GoogleSection({ google, setGoogle, f, onImported }: { google: GoogleSta
         </div>
       ) : !google.email ? (
         <div className="row between">
-          <span style={{ fontWeight: 500 }}>Not connected</span>
-          <button className="btn primary" disabled={!!busy} onClick={connect}>
-            {busy ?? "Connect Google"}
+          <span style={{ fontWeight: 500 }}>{google.connecting ? "Finish signing in in your browser…" : "Not connected"}</span>
+          <button className={google.connecting ? "btn" : "btn primary"} onClick={google.connecting ? google.cancel : () => google.connect()}>
+            {google.connecting ? "Cancel" : "Connect Google"}
           </button>
         </div>
       ) : (
@@ -1145,7 +1257,7 @@ function SettingsPage({
   books: Book[];
   f: Fmt;
   onOpenBook: (b: Book) => void;
-  google: GoogleStatus;
+  google: GoogleCtl;
   setGoogle: (g: GoogleStatus) => void;
   onImported: (trackerId: string) => void;
 }) {
@@ -1198,7 +1310,7 @@ function SettingsPage({
         <div>
           <h2 style={{ fontSize: 16 }}>Books</h2>
           <span className="muted" style={{ fontSize: 13 }}>
-            Choose a book to rename it, change its timeframe, push it to Google Sheets or remove it.
+            Choose a book to rename it, change its timeframe, back it up to Google Sheets or remove it.
           </span>
         </div>
         {books.length === 0 && <span className="muted">No books yet.</span>}

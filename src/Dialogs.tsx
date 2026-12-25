@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { api, centsToInput, errText, openSheet, parseSignedCents, today } from "./api";
-import type { Book, Category, Kind, SubEdit, TrackerKind, TrackerSummary, TrackerView } from "./api";
+import type { Book, Category, GoogleCtl, Kind, RemoteBook, SubEdit, TrackerKind, TrackerSummary, TrackerView } from "./api";
 import { DateField, EntryForm, FieldError, fmt, Label, notify, type Target, type TxKind } from "./ui";
 
 export function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
@@ -81,14 +81,85 @@ function KindChoice({ kind, setKind }: { kind: TrackerKind; setKind: (k: Tracker
   );
 }
 
+// ---------- Sync setup ----------
+
+/** Shown after connecting: adds books found in Drive and backs up local ones in one go. */
+export function SyncSetupDialog({ local, remote, onClose }: { local: Book[]; remote: RemoteBook[]; onClose: () => void }) {
+  const [skip, setSkip] = useState<Set<string>>(new Set());
+  const [done, setDone] = useState<Set<string>>(new Set());
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const jobs = [
+    ...remote.map((r) => ({ id: r.id, name: r.name, run: () => api.importBook(r.id) as Promise<unknown> })),
+    ...local.map((b) => ({ id: b.id, name: b.name, run: () => api.pushBook(b.id) as Promise<unknown> })),
+  ];
+  const todo = jobs.filter((j) => !skip.has(j.id) && !done.has(j.id));
+
+  const start = async () => {
+    setError(null);
+    const failed: string[] = [];
+    for (const [i, j] of todo.entries()) {
+      setBusy(`Syncing ${j.name} (${i + 1} of ${todo.length})…`);
+      try {
+        await j.run();
+        setDone((d) => new Set(d).add(j.id));
+      } catch (e) {
+        failed.push(`${j.name}: ${errText(e)}`);
+      }
+    }
+    setBusy(null);
+    if (failed.length) return setError(failed.join(" "));
+    notify(`${plural(todo.length, "book")} synced`);
+    onClose();
+  };
+  const toggle = (id: string) =>
+    setSkip((s) => {
+      const n = new Set(s);
+      if (!n.delete(id)) n.add(id);
+      return n;
+    });
+  const list = (title: string, hint: string, items: { id: string; name: string }[]) =>
+    items.length > 0 && (
+      <div className="dialog-section">
+        <b>{title}</b>
+        <span className="muted small">{hint}</span>
+        {items.map((x) => (
+          <label key={x.id} className="check">
+            <input type="checkbox" checked={!skip.has(x.id)} disabled={!!busy || done.has(x.id)} onChange={() => toggle(x.id)} />
+            {x.name}
+            {done.has(x.id) && <span className="muted small">Done</span>}
+          </label>
+        ))}
+      </div>
+    );
+
+  return (
+    <Modal title="Sync your books" onClose={busy ? () => {} : onClose}>
+      <h2>Google is connected</h2>
+      <span className="muted">Choose what to sync on this device. You can change this later.</span>
+      {list("In your Google Drive", "Books you made on another device. They'll be added here.", remote)}
+      {list("Only on this device", "Each one gets its own spreadsheet in your Google Drive.", local)}
+      <FormError error={error} />
+      <div className="row" style={{ justifyContent: "flex-end" }}>
+        <button className="btn big" disabled={!!busy} onClick={onClose}>
+          Not now
+        </button>
+        <button className="btn big primary" disabled={!!busy || !todo.length} onClick={start}>
+          {busy ?? `Sync ${plural(todo.length, "book")}`}
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
 // ---------- New book ----------
 
 export function NewBookDialog({
-  connected,
+  google: account,
   onClose,
   onCreated,
 }: {
-  connected: boolean;
+  google: GoogleCtl;
   onClose: () => void;
   onCreated: (trackerId: string, pushError?: string) => void;
 }) {
@@ -100,7 +171,7 @@ export function NewBookDialog({
   const [start, setStart] = useState(today());
   const [end, setEnd] = useState("");
   const [ongoing, setOngoing] = useState(true);
-  const [google, setGoogle] = useState(connected);
+  const [google, setGoogle] = useState(!!account.email);
   const [busy, setBusy] = useState<string | null>(null);
   const [errs, setErrs] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
@@ -189,15 +260,20 @@ export function NewBookDialog({
         <div className="field">
           <span>Save to</span>
           <div className="choices">
-            <button type="button" className="choice" aria-pressed={google} disabled={!connected} onClick={() => setGoogle(true)}>
+            <button type="button" className="choice" aria-pressed={google} disabled={account.connecting} onClick={async () => setGoogle(!!account.email || (await account.connect(false)))}>
               <b>Google Sheets</b>
-              <span className="small muted">{connected ? "Synced to your Google Drive" : "Connect Google in Settings first"}</span>
+              <span className="small muted">{account.email ? "Synced to your Google Drive" : account.connecting ? "Finish signing in in your browser…" : "Click to connect your Google account"}</span>
             </button>
             <button type="button" className="choice" aria-pressed={!google} onClick={() => setGoogle(false)}>
               <b>This device only</b>
-              <span className="small muted">Works offline, push later</span>
+              <span className="small muted">Works offline, back up later</span>
             </button>
           </div>
+          {account.connecting && (
+            <button type="button" className="link small" style={{ alignSelf: "flex-start" }} onClick={account.cancel}>
+              Cancel sign-in
+            </button>
+          )}
         </div>
 
         <p className="muted small" style={{ margin: 0 }}>
@@ -534,7 +610,7 @@ function TrackerEditRow({ t, canRemove, onChanged }: { t: TrackerSummary; canRem
   );
 }
 
-export function BookDialog({ b, connected, onClose, onChanged, onRefresh }: { b: Book; connected: boolean; onClose: () => void; onChanged: () => void; onRefresh: () => void }) {
+export function BookDialog({ b, google, onClose, onChanged, onRefresh }: { b: Book; google: GoogleCtl; onClose: () => void; onChanged: () => void; onRefresh: () => void }) {
   const [name, setName] = useState(b.name);
   const [start, setStart] = useState(b.startDate);
   const [end, setEnd] = useState(b.endDate ?? "");
@@ -615,22 +691,24 @@ export function BookDialog({ b, connected, onClose, onChanged, onRefresh }: { b:
         </div>
       ) : (
         <div className="dialog-section">
-          <b>Push to Google Sheets</b>
+          <b>Back up to Google Sheets</b>
           <span className="muted small">
-            {connected ? "Creates a spreadsheet in your Google Drive and keeps it in sync from now on." : "Connect Google in Settings to back up and sync this book."}
+            {google.connecting ? "Finish signing in in your browser…" : "Creates a spreadsheet in your Google Drive and keeps it in sync from now on."}
           </span>
           <button
             className="btn outline-blue"
             style={{ alignSelf: "flex-start" }}
-            disabled={!connected || busy}
-            onClick={() =>
+            disabled={busy && !google.connecting}
+            onClick={async () => {
+              if (google.connecting) return google.cancel();
+              if (!google.email && !(await google.connect(false))) return;
               run(async () => {
                 await api.pushBook(b.id);
                 notify("Spreadsheet created");
-              })
-            }
+              });
+            }}
           >
-            {busy ? "Working…" : "Push to Google Sheets"}
+            {google.connecting ? "Cancel sign-in" : busy ? "Working…" : google.email ? "Back up to Google Sheets" : "Connect Google and back up"}
           </button>
         </div>
       )}

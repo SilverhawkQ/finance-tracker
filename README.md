@@ -47,10 +47,12 @@ Download the installer from **[Releases](../../releases)** (the newest version i
 
 ### Connect Google
 
-1. In the app, go to **Settings → Connect Google**. Your browser opens to sign in.
+1. Click **Connect** in the sidebar. Your browser opens to sign in.
 2. Google may show **"Google hasn't verified this app"** while the app is in testing. Choose **Continue**.
 3. Allow access to *the Google Drive files this app uses*. The app can't see any of your other files.
-4. On a second computer, use **Settings → Find my books** to add books you created elsewhere.
+4. Choose which books to sync: ones already in your Google Drive, and ones saved only on this device. You can do this later from **Settings → Find my books**.
+
+The app syncs when it opens, after each change, and when you come back to it. If your sign-in expires, click **Reconnect** in the sidebar.
 
 Your sign-in is stored in your computer's keychain (Windows Credential Manager or macOS Keychain). App settings such as theme, currency and date format stay on each device.
 
@@ -72,6 +74,8 @@ bun run tauri dev     # run in development
 bun run tauri build   # build installers into src-tauri/target/release/bundle/
 ```
 
+Development builds keep their own database and Google sign-in (`com.fintrack.app.dev`), separate from the installed app, so testing doesn't touch your real books.
+
 For a Mac build that runs on both Apple Silicon and Intel:
 
 ```bash
@@ -90,7 +94,8 @@ Without a Google OAuth client the app builds and runs offline only. To turn on G
    - Add the scope `https://www.googleapis.com/auth/drive.file`.
 3. Go to **Clients → Create client → Desktop app**, then **Download JSON**.
 4. Save that file as `src-tauri/google-client.json`. It's git-ignored, so never commit it.
-5. Rebuild. The client is built into the app, so a build made before the file was added has no Google sign-in.
+5. While the project's publishing status is **Testing**, Google ends every sign-in after 7 days. To avoid that, choose **Audience → Publish app**.
+6. Rebuild. The client is built into the app, so a build made before the file was added has no Google sign-in.
 
 ### Releases
 

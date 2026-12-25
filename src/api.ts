@@ -47,6 +47,11 @@ export type Book = {
   trackers: TrackerSummary[];
 };
 export type GoogleStatus = { configured: boolean; email: string | null };
+/** Google state plus sign-in, shared by every place that offers it. connect() resolves to whether it worked. */
+export type GoogleCtl = GoogleStatus & { connecting: boolean; connect: (offerSetup?: boolean) => Promise<boolean>; cancel: () => void };
+export const SIGN_IN_CANCELLED = "Google sign-in was cancelled.";
+/** Matches the backend's expired sign-in message. */
+export const needsReconnect = (error: string | null) => !!error?.includes("Reconnect to keep syncing");
 export type RemoteBook = { id: string; name: string; startDate: string; endDate: string | null; modified: string; added: boolean };
 export const openSheet = (id: string) => openUrl(`https://docs.google.com/spreadsheets/d/${id}/edit`);
 export type Category = {
@@ -125,6 +130,7 @@ export const api = {
   setSetting: (key: keyof Settings, value: string) => invoke<void>("set_setting", { key, value }),
   googleStatus: () => invoke<GoogleStatus>("google_status"),
   googleConnect: () => invoke<string>("google_connect"),
+  googleCancel: () => invoke<void>("google_cancel"),
   googleDisconnect: () => invoke<void>("google_disconnect"),
   pushBook: (id: string) => invoke<void>("push_book", { id }),
   syncBooks: (all: boolean) => invoke<string[]>("sync_books", { all }),
